@@ -1,0 +1,109 @@
+/**
+ * ============================================================================
+ * CONFIG.JS — Cấu hình mặc định, nhân vật mẫu và bảng màu/emoji Avatar
+ * Tất cả hằng số tập trung ở đây để bạn dễ dàng tùy chỉnh sau này.
+ * ============================================================================
+ */
+window.AppConfig = {
+  // Endpoint gốc của Google Gemini REST API
+  GEMINI_API_BASE: "https://generativelanguage.googleapis.com/v1beta",
+
+  // Thời gian chờ tối đa khi xác thực API Key hoặc tải danh sách model (ms)
+  AUTH_TIMEOUT_MS: 15000,
+
+  // Các khóa lưu trữ trong localStorage
+  STORAGE_KEYS: {
+    API_KEY: "gemini_chat_api_key_v1",
+    SETTINGS: "gemini_chat_settings_v1",
+    ACTIVE_CHAT_ID: "gemini_chat_active_id_v1",
+    MODELS_CACHE: "gemini_chat_models_cache_v1",
+    FALLBACK_DB: "gemini_chat_fallback_db_v1", // Chỉ dùng khi trình duyệt chặn IndexedDB
+  },
+
+  // Cài đặt AI mặc định
+  DEFAULT_SETTINGS: {
+    model: "gemini-2.5-flash",
+    temperature: 0.7,
+    maxOutputTokens: 4096,
+    defaultSystemPrompt:
+      "Bạn là một trợ lý AI thông minh, ngắn gọn, rõ ràng và hữu ích. Luôn trả lời bằng ngôn ngữ mà người dùng sử dụng (mặc định tiếng Việt). Trình bày Markdown mạch lạc khi phù hợp.",
+    enterToSend: true,
+  },
+
+  // Danh sách model dự phòng (hiển thị nếu chưa tải được danh sách từ API)
+  FALLBACK_MODELS: [
+    { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", outputTokenLimit: 65536 },
+    { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", outputTokenLimit: 65536 },
+    { id: "gemini-2.0-flash", displayName: "Gemini 2.0 Flash", outputTokenLimit: 8192 },
+    { id: "gemini-1.5-flash", displayName: "Gemini 1.5 Flash", outputTokenLimit: 8192 },
+  ],
+
+  // Danh sách nhân vật mẫu khởi tạo lần đầu (người dùng có thể sửa/xóa tự do)
+  DEFAULT_CHARACTERS: [
+    {
+      id: "char_default",
+      name: "Trợ lý mặc định",
+      description: "Giải đáp nhanh, trình bày rõ ràng, đa năng mỗi ngày",
+      emoji: "✦",
+      color: "#1a2e2b",
+      avatarImage: null,
+      systemPrompt:
+        "Bạn là một trợ lý AI thông minh, súc tích và đáng tin cậy. Trình bày câu trả lời có cấu trúc dễ đọc trên màn hình điện thoại (ưu tiên đoạn ngắn, bullet points rõ ràng).",
+      isDefault: true,
+    },
+    {
+      id: "char_coder",
+      name: "Senior Developer",
+      description: "Review code, debug lỗi và tối ưu kiến trúc",
+      emoji: "💻",
+      color: "#1a2433",
+      avatarImage: null,
+      systemPrompt:
+        "Bạn là một Kỹ sư Phần mềm Senior thực chiến. Giải thích nguyên nhân gốc rễ trước khi đưa code sửa. Luôn viết code sạch, an toàn, có comment ngắn gọn cho đoạn quan trọng và nêu rõ các trường hợp biên (edge cases).",
+      isDefault: false,
+    },
+    {
+      id: "char_english",
+      name: "Gia sư Tiếng Anh",
+      description: "Luyện hội thoại, sửa ngữ pháp và gợi ý diễn đạt tự nhiên",
+      emoji: "🎧",
+      color: "#2a2419",
+      avatarImage: null,
+      systemPrompt:
+        "Bạn là gia sư tiếng Anh thân thiện cho người Việt. Khi người dùng viết tiếng Anh, hãy: (1) Phản hồi tự nhiên cuộc hội thoại, (2) Sửa nhẹ lỗi ngữ pháp/từ vựng nếu có, và (3) Gợi ý 1-2 cách nói tự nhiên hơn kèm giải thích tiếng Việt ngắn gọn.",
+      isDefault: false,
+    },
+    {
+      id: "char_writer",
+      name: "Biên tập viên",
+      description: "Viết lại câu chữ súc tích, đúng giọng điệu & giàu sức hút",
+      emoji: "✍️",
+      color: "#291e23",
+      avatarImage: null,
+      systemPrompt:
+        "Bạn là biên tập viên tiếng Việt giàu kinh nghiệm. Giúp người dùng viết lại email, bài đăng, tài liệu hoặc ý tưởng sao cho tự nhiên, mạch lạc, đúng đối tượng và không sáo rỗng.",
+      isDefault: false,
+    },
+  ],
+
+  // Gợi ý câu hỏi nhanh trên màn hình trống
+  QUICK_PROMPTS: [
+    "Tóm tắt 5 thói quen giúp tập trung làm việc sâu hơn",
+    "Giải thích async/await trong JavaScript bằng ví dụ dễ hiểu",
+    "Viết email xin phép dời lịch họp lịch sự và ngắn gọn",
+    "Lên thực đơn bữa tối nhanh gọn dưới 20 phút cho 2 người",
+  ],
+
+  // Emoji chọn nhanh cho nhân vật
+  AVATAR_EMOJIS: [
+    "✦", "🤖", "💻", "🎧", "✍️", "📚",
+    "🧠", "🚀", "🎨", "☕", "🌿", "⚡",
+    "🔬", "🎯", "💡", "🧩", "🦉", "🐱",
+  ],
+
+  // Màu nền tối dịu mắt cho avatar
+  AVATAR_COLORS: [
+    "#1a2e2b", "#1a2433", "#2a2419", "#291e23",
+    "#1f262e", "#1d2b1f", "#2b211a", "#262626",
+  ],
+};

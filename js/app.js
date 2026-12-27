@@ -1,0 +1,1898 @@
+/**
+ * ============================================================================
+ * APP.JS — Bộ điều phối chính của ứng dụng Gemini Chat (Mobile-First)
+ * Quản lý:
+ *   - Cổng xác thực API Key & Đổi Key / Đăng xuất
+ *   - Cấu trúc hội thoại dạng cây (Branching thật cho Edit & Regenerate)
+ *   - Streaming SSE mượt mà với requestAnimationFrame & nút Dừng tạo
+ *   - Quản lý nhiều Nhân vật (Avatar emoji/màu/ảnh tải lên + System Prompt)
+ *   - Cài đặt AI, Xuất/Nhập JSON & Markdown, Cử chỉ vuốt mở Sidebar trên mobile
+ * ============================================================================
+ */
+(function () {
+  "use strict";
+
+  const Config = window.AppConfig;
+  const UI = window.AppUI;
+  const Storage = window.AppStorage;
+  const API = window.GeminiAPI;
+  const MD = window.AppMarkdown;
+  const { $, $$ } = UI;
+
+  // --------------------------------------------------------------------------
+  // TRẠNG THÁI ỨNG DỤNG (SINGLE SOURCE OF TRUTH)
+  // --------------------------------------------------------------------------
+  const state = {
+    apiKey: "",
+    settings: { ...Config.DEFAULT_SETTINGS },
+    models: [], // Danh sách model lấy từ API (hoặc fallback)
+    conversations: [],
+    characters: [],
+    activeChatId: null,
+    drawerTab: "chats", // "chats" | "characters"
+    searchQuery: "",
+
+    // Streaming state
+    isStreaming: false,
+    abortController: null,
+    streamingChatId: null,
+    streamingNodeId: null,
+    rafId: null,
+
+    // Auto-scroll state
+    autoScroll: true,
+
+    // Đang chỉnh sửa tin nhắn nào
+    editingMessageId: null,
+
+    // Trạng thái form chỉnh sửa nhân vật
+    charDraft: {
+      id: null,
+      emoji: "✦",
+      color: "#1a2e2b",
+      avatarImage: null,
+    },
+  };
+
+  // --------------------------------------------------------------------------
+  // CÁC HÀM HỖ TRỢ CÂY HỘI THOẠI (BRANCHING)
+  // --------------------------------------------------------------------------
+
+  /** Lấy object hội thoại đang mở */
+  function getActiveChat() {
+    if (!state.activeChatId) return null;
+    return state.conversations.find((c) => c.id === state.activeChatId) || null;
+  }
+
+  /** Tìm nhân vật theo ID (fallback về nhân vật mặc định đầu tiên) */
+  function getCharacterById(id) {
+    return (
+      state.characters.find((ch) => ch.id === id) ||
+      state.characters.find((ch) => ch.isDefault) ||
+      state.characters[0] ||
+      Config.DEFAULT_CHARACTERS[0]
+    );
+  }
+
+  /** System Prompt hiệu lực cho một cuộc trò chuyện (ưu tiên prompt riêng của chat) */
+  function getEffectiveSystemPrompt(conv) {
+    if (conv && typeof conv.customSystemPrompt === "string") {
+      return conv.customSystemPrompt;
+    }
+    if (conv) {
+      const char = getCharacterById(conv.characterId);
+      if (char && char.systemPrompt) return char.systemPrompt;
+    }
+    return state.settings.defaultSystemPrompt || "";
+  }
+
+  /** Model hiệu lực cho cuộc trò chuyện */
+  function getEffectiveModel(conv) {
+    if (conv && conv.model) return conv.model;
+    return state.settings.model || Config.DEFAULT_SETTINGS.model;
+  }
+
+  /** Truy ngược từ currentLeafId về root để lấy danh sách tin nhắn nhánh hiện tại */
+  function getActivePath(conv) {
+    if (!conv || !conv.nodes || !conv.currentLeafId) return [];
+    const path = [];
+    const visited = new Set();
+    let currId = conv.currentLeafId;
+
+    while (currId && conv.nodes[currId] && !visited.has(currId)) {
+      visited.add(currId);
+      path.push(conv.nodes[currId]);
+      currId = conv.nodes[currId].parentId;
+    }
+
+    return path.reverse();
+  }
+
+  /** Lấy các tin nhắn anh em (cùng parentId) để hiển thị bộ chuyển nhánh < 1/2 > */
+  function getSiblings(conv, nodeId) {
+    const node = conv?.nodes?.[nodeId];
+    if (!node) return [];
+    return Object.values(conv.nodes)
+      .filter((n) => (n.parentId || null) === (node.parentId || null))
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  /** Đi xuống node lá mới nhất thuộc nhánh con của một node */
+  function findNewestLeaf(conv, startId) {
+    let currId = startId;
+    const visited = new Set();
+    while (currId && !visited.has(currId)) {
+      visited.add(currId);
+      const children = Object.values(conv.nodes)
+        .filter((n) => n.parentId === currId)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      if (!children.length) break;
+      currId = children[0].id;
+    }
+    return currId;
+  }
+
+  /** Đảm bảo tạo mới một object hội thoại chuẩn */
+  function createConversationObject(characterId) {
+    const char = getCharacterById(characterId);
+    const id = UI.uid("chat");
+    const now = Date.now();
+    return {
+      id,
+      title: "Đoạn chat mới",
+      characterId: char ? char.id : null,
+      model: state.settings.model,
+      customSystemPrompt: null, // null = kế thừa System Prompt từ nhân vật
+      nodes: {},
+      currentLeafId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  /** Lưu hội thoại xuống IndexedDB và cập nhật thứ tự mới nhất */
+  async function persistConversation(conv) {
+    conv.updatedAt = Date.now();
+    const idx = state.conversations.findIndex((c) => c.id === conv.id);
+    if (idx >= 0) state.conversations[idx] = conv;
+    else state.conversations.unshift(conv);
+    state.conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    await Storage.saveConversation(conv);
+  }
+
+  // --------------------------------------------------------------------------
+  // TỐI ƯU KHUNG NHÌN DI ĐỘNG (Xử lý bàn phím ảo với VisualViewport API)
+  // --------------------------------------------------------------------------
+  function setupMobileViewport() {
+    const updateHeight = () => {
+      const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+      document.documentElement.style.setProperty("--vvh", `${Math.round(h)}px`);
+      if (state.autoScroll && state.isStreaming) {
+        scrollToBottom(false);
+      }
+    };
+
+    updateHeight();
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", updateHeight);
+      window.visualViewport.addEventListener("scroll", updateHeight);
+    } else {
+      window.addEventListener("resize", updateHeight);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. CỔNG XÁC THỰC API KEY & ĐĂNG XUẤT
+  // --------------------------------------------------------------------------
+
+  function setAuthError(msg) {
+    const alert = $("#auth-alert");
+    const text = $("#auth-alert-text");
+    if (!msg) {
+      alert.classList.add("hidden");
+      text.textContent = "";
+      return;
+    }
+    text.textContent = msg;
+    alert.classList.remove("hidden");
+  }
+
+  function setAuthLoading(loading) {
+    const btn = $("#auth-submit-btn");
+    const input = $("#auth-key-input");
+    const spinner = $("#auth-submit-spinner");
+    const label = $("#auth-submit-label");
+
+    btn.disabled = loading;
+    input.disabled = loading;
+    spinner.classList.toggle("hidden", !loading);
+    label.textContent = loading ? "Đang kiểm tra với Google..." : "Kiểm tra & Đăng nhập";
+  }
+
+  function showAuthGate(prefillError = "") {
+    $("#app-shell").classList.add("hidden");
+    const gate = $("#auth-gate");
+    gate.classList.remove("hidden", "is-leaving");
+    setAuthLoading(false);
+    setAuthError(prefillError);
+    $("#auth-key-input").value = "";
+    setTimeout(() => $("#auth-key-input").focus(), 120);
+  }
+
+  async function enterMainApp() {
+    const gate = $("#auth-gate");
+    gate.classList.add("is-leaving");
+    setTimeout(() => {
+      gate.classList.add("hidden");
+      gate.classList.remove("is-leaving");
+    }, 220);
+
+    $("#app-shell").classList.remove("hidden");
+    $("#drawer-key-preview").textContent = UI.maskKey(state.apiKey);
+
+    // Đảm bảo có ít nhất một đoạn chat đang mở
+    const restoredId = Storage.getActiveChatId();
+    if (restoredId && state.conversations.some((c) => c.id === restoredId)) {
+      state.activeChatId = restoredId;
+    } else if (state.conversations.length > 0) {
+      state.activeChatId = state.conversations[0].id;
+    } else {
+      const firstChat = createConversationObject(state.characters[0]?.id);
+      await persistConversation(firstChat);
+      state.activeChatId = firstChat.id;
+    }
+
+    Storage.saveActiveChatId(state.activeChatId);
+    ensureValidSelectedModel();
+    updateComposerHint();
+    renderAll();
+    scrollToBottom(false);
+  }
+
+  function ensureValidSelectedModel() {
+    if (!state.models.length) {
+      state.models = [...Config.FALLBACK_MODELS];
+    }
+    const exists = state.models.some((m) => m.id === state.settings.model);
+    if (!exists && state.models.length > 0) {
+      state.settings.model = state.models[0].id;
+      Storage.saveSettings(state.settings);
+    }
+  }
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    const key = $("#auth-key-input").value.trim();
+    setAuthError("");
+    setAuthLoading(true);
+
+    try {
+      // Gọi request thực tế GET /v1beta/models để kiểm tra key & tải danh sách model
+      const models = await API.verifyKeyAndFetchModels(key);
+
+      // CHỈ KHI xác thực thành công mới lưu API Key vào localStorage
+      state.apiKey = key;
+      state.models = models;
+      Storage.saveApiKey(key);
+      Storage.saveCachedModels(models);
+
+      ensureValidSelectedModel();
+      UI.toast("Đăng nhập thành công!", "success", 1800);
+      await enterMainApp();
+    } catch (err) {
+      // Không cho vào ứng dụng khi key lỗi / mạng lỗi
+      setAuthError(err.message || "Không thể xác thực API Key. Vui lòng thử lại.");
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleLogout() {
+    const confirmed = await UI.showDialog({
+      title: "Đăng xuất & Xóa API Key?",
+      description:
+        "API Key sẽ bị xóa khỏi trình duyệt này. Lịch sử hội thoại và nhân vật vẫn được giữ nguyên trên thiết bị.",
+      confirmText: "Xóa Key & Đăng xuất",
+      cancelText: "Hủy",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    stopGenerating();
+    Storage.clearApiKey();
+    state.apiKey = "";
+    closeDrawer();
+    UI.closeAllSheets();
+    showAuthGate();
+    UI.toast("Đã xóa API Key khỏi trình duyệt.");
+  }
+
+  async function handleChangeKeySubmit() {
+    const input = $("#change-key-input");
+    const alert = $("#change-key-alert");
+    const alertText = $("#change-key-alert-text");
+    const btn = $("#btn-confirm-change-key");
+    const spinner = $("#change-key-spinner");
+    const label = $("#change-key-label");
+
+    const newKey = input.value.trim();
+    alert.classList.add("hidden");
+    btn.disabled = true;
+    input.disabled = true;
+    spinner.classList.remove("hidden");
+    label.textContent = "Đang kiểm tra...";
+
+    try {
+      const models = await API.verifyKeyAndFetchModels(newKey);
+      state.apiKey = newKey;
+      state.models = models;
+      Storage.saveApiKey(newKey);
+      Storage.saveCachedModels(models);
+      ensureValidSelectedModel();
+
+      $("#drawer-key-preview").textContent = UI.maskKey(newKey);
+      $("#settings-key-mask").textContent = UI.maskKey(newKey);
+      populateModelSelect();
+      UI.closeSheet("sheet-change-key");
+      input.value = "";
+      UI.toast("Đã cập nhật và xác thực API Key mới!", "success");
+    } catch (err) {
+      alertText.textContent = err.message || "Key mới không hợp lệ.";
+      alert.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      input.disabled = false;
+      spinner.classList.add("hidden");
+      label.textContent = "Xác thực & Lưu";
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. RENDER GIAO DIỆN CHÍNH (Header, Messages, Sidebar Drawer)
+  // --------------------------------------------------------------------------
+
+  function renderAll() {
+    renderHeader();
+    renderMessages();
+    renderDrawerContent();
+  }
+
+  function renderHeader() {
+    const conv = getActiveChat();
+    const char = getCharacterById(conv?.characterId);
+    UI.renderAvatarContent($("#header-avatar"), char);
+    $("#header-title").textContent = char ? char.name : "Gemini Chat";
+    const modelShort = getEffectiveModel(conv).replace(/^models\//, "");
+    const hasCustomPrompt = conv && typeof conv.customSystemPrompt === "string";
+    $("#header-meta").textContent = hasCustomPrompt ? `${modelShort} · Prompt riêng` : modelShort;
+  }
+
+  function updateComposerHint() {
+    $("#composer-hint").textContent = state.settings.enterToSend
+      ? "Enter để gửi · Shift+Enter xuống dòng"
+      : "Bấm nút mũi tên để gửi · Enter xuống dòng";
+  }
+
+  function updateComposerButtons() {
+    const input = $("#composer-input");
+    const sendBtn = $("#btn-send-message");
+    const stopBtn = $("#btn-stop-generating");
+
+    if (state.isStreaming) {
+      sendBtn.classList.add("hidden");
+      stopBtn.classList.remove("hidden");
+    } else {
+      stopBtn.classList.add("hidden");
+      sendBtn.classList.remove("hidden");
+      sendBtn.disabled = !input.value.trim();
+    }
+  }
+
+  function autoResizeComposer() {
+    const input = $("#composer-input");
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+    updateComposerButtons();
+  }
+
+  function renderEmptyState(container, conv) {
+    const char = getCharacterById(conv?.characterId);
+    const avatarWrap = document.createElement("div");
+    avatarWrap.className = "avatar avatar-lg";
+    UI.renderAvatarContent(avatarWrap, char);
+
+    const promptsHtml = Config.QUICK_PROMPTS.map(
+      (p) => `
+        <button type="button" class="quick-prompt-btn" data-quick-prompt="${UI.escapeHtml(p)}">
+          <span>${UI.escapeHtml(p)}</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+          </svg>
+        </button>
+      `
+    ).join("");
+
+    container.innerHTML = `
+      <div class="empty-state">
+        <div id="empty-avatar-slot"></div>
+        <h2 class="empty-title">${UI.escapeHtml(char ? char.name : "Bắt đầu trò chuyện")}</h2>
+        <p class="empty-desc">${UI.escapeHtml(char?.description || "Hãy đặt câu hỏi bất kỳ để bắt đầu cuộc trò chuyện với Gemini.")}</p>
+        <div class="quick-prompts">${promptsHtml}</div>
+      </div>
+    `;
+    const slot = $("#empty-avatar-slot", container);
+    if (slot) slot.replaceWith(avatarWrap);
+  }
+
+  /** Tạo HTML hiển thị trạng thái kết thúc đặc biệt của phản hồi AI */
+  function buildFinishBadgeHtml(node) {
+    if (node.stopped) {
+      return `<div class="msg-badge">Đã dừng tạo</div>`;
+    }
+    if (node.finishReason === "MAX_TOKENS") {
+      return `<div class="msg-badge msg-badge-warn">Đã đạt giới hạn Max Output Tokens</div>`;
+    }
+    if (node.finishReason === "SAFETY" || node.finishReason === "PROHIBITED_CONTENT") {
+      return `<div class="msg-badge msg-badge-warn">Nội dung bị giới hạn bởi bộ lọc an toàn</div>`;
+    }
+    if (node.finishReason === "RECITATION") {
+      return `<div class="msg-badge msg-badge-warn">Phản hồi bị cắt do kiểm tra bản quyền</div>`;
+    }
+    return "";
+  }
+
+  /** Xây dựng nội dung bên trong block tin nhắn AI (hỗ trợ cập nhật mượt lúc stream) */
+  function buildModelBodyHtml(node, isCurrentlyStreaming) {
+    let html = "";
+
+    // Khối quá trình suy nghĩ (nếu model trả về part.thought)
+    if (node.thought && node.thought.trim()) {
+      const label = isCurrentlyStreaming && !node.text ? "Đang suy nghĩ..." : "Quá trình suy nghĩ";
+      html += `
+        <div class="thought-block" data-thought-id="${UI.escapeHtml(node.id)}">
+          <button type="button" class="thought-toggle" aria-expanded="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+            </svg>
+            <span>${label}</span>
+            <svg class="thought-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </button>
+          <div class="thought-content">${UI.escapeHtml(node.thought)}</div>
+        </div>
+      `;
+    }
+
+    // Lỗi nếu có
+    if (node.error) {
+      if (node.text) {
+        html += `<div class="markdown-body">${MD.render(node.text)}</div>`;
+      }
+      const isKeyErr = node.errorCode === "INVALID_KEY";
+      html += `
+        <div class="msg-error-card" style="margin-top:${node.text ? "8px" : "0"};">
+          <span>${UI.escapeHtml(node.error)}</span>
+          <div class="msg-error-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="regenerate" data-msg-id="${UI.escapeHtml(node.id)}">Thử lại</button>
+            ${isKeyErr ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-change-key">Đổi API Key</button>` : ""}
+          </div>
+        </div>
+      `;
+      return html;
+    }
+
+    // Đang chờ token đầu tiên
+    if (isCurrentlyStreaming && !node.text) {
+      html += `
+        <div class="typing-indicator" aria-label="AI đang soạn trả lời">
+          <span class="typing-dot"></span>
+          <span class="typing-dot"></span>
+          <span class="typing-dot"></span>
+        </div>
+      `;
+      return html;
+    }
+
+    html += `<div class="markdown-body">${MD.render(node.text || "")}${isCurrentlyStreaming ? '<span class="streaming-cursor" aria-hidden="true"></span>' : ""}</div>`;
+    if (!isCurrentlyStreaming) {
+      html += buildFinishBadgeHtml(node);
+    }
+    return html;
+  }
+
+  /** Tạo thanh nút Copy / Edit / Regenerate và chuyển nhánh < 1/2 > */
+  function buildMessageActionsHtml(conv, node, isCurrentlyStreaming) {
+    if (isCurrentlyStreaming) return "";
+
+    const siblings = getSiblings(conv, node.id);
+    const hasBranches = siblings.length > 1;
+    const siblingIndex = siblings.findIndex((s) => s.id === node.id);
+
+    let html = `<div class="msg-actions">`;
+
+    if (hasBranches) {
+      html += `
+        <div class="branch-switcher" aria-label="Chuyển nhánh hội thoại">
+          <button type="button" class="branch-btn" data-action="branch-prev" data-msg-id="${UI.escapeHtml(node.id)}" ${siblingIndex <= 0 ? "disabled" : ""} aria-label="Nhánh trước">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <span>${siblingIndex + 1}/${siblings.length}</span>
+          <button type="button" class="branch-btn" data-action="branch-next" data-msg-id="${UI.escapeHtml(node.id)}" ${siblingIndex >= siblings.length - 1 ? "disabled" : ""} aria-label="Nhánh tiếp">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </div>
+      `;
+    }
+
+    // Copy
+    if (node.text) {
+      html += `
+        <button type="button" class="msg-action-btn" data-action="copy-msg" data-msg-id="${UI.escapeHtml(node.id)}" aria-label="Sao chép nội dung">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span>Copy</span>
+        </button>
+      `;
+    }
+
+    // Edit (chỉ cho tin nhắn người dùng để tạo nhánh mới & gửi lại)
+    if (node.role === "user") {
+      html += `
+        <button type="button" class="msg-action-btn" data-action="edit-msg" data-msg-id="${UI.escapeHtml(node.id)}" aria-label="Chỉnh sửa và gửi lại">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+          </svg>
+          <span>Sửa</span>
+        </button>
+      `;
+    }
+
+    // Regenerate (chỉ cho tin nhắn AI)
+    if (node.role === "model" && !node.error) {
+      html += `
+        <button type="button" class="msg-action-btn" data-action="regenerate" data-msg-id="${UI.escapeHtml(node.id)}" aria-label="Tạo lại câu trả lời">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span>Tạo lại</span>
+        </button>
+      `;
+    }
+
+    html += `</div>`;
+    return html;
+  }
+
+  function renderMessages() {
+    const container = $("#messages-container");
+    const conv = getActiveChat();
+    const path = getActivePath(conv);
+
+    if (!conv || path.length === 0) {
+      renderEmptyState(container, conv);
+      updateScrollBottomBtn();
+      return;
+    }
+
+    const char = getCharacterById(conv.characterId);
+    const fragment = document.createDocumentFragment();
+
+    for (const node of path) {
+      const article = document.createElement("article");
+      article.className = `msg ${node.role === "user" ? "msg-user" : "msg-model"}`;
+      article.dataset.msgId = node.id;
+
+      const isCurrStream = state.isStreaming && state.streamingNodeId === node.id;
+
+      if (node.role === "user") {
+        article.innerHTML = `
+          <div class="msg-user-bubble">${UI.escapeHtml(node.text)}</div>
+          ${buildMessageActionsHtml(conv, node, false)}
+        `;
+      } else {
+        const avatarEl = document.createElement("div");
+        avatarEl.className = "avatar avatar-sm";
+        avatarEl.style.width = "24px";
+        avatarEl.style.height = "24px";
+        avatarEl.style.fontSize = "12px";
+        avatarEl.style.borderRadius = "8px";
+        UI.renderAvatarContent(avatarEl, char);
+
+        const roleRow = document.createElement("div");
+        roleRow.className = "msg-role-row";
+        roleRow.appendChild(avatarEl);
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "msg-role-name";
+        nameSpan.textContent = char ? char.name : "Gemini";
+        roleRow.appendChild(nameSpan);
+
+        if (node.createdAt) {
+          const timeSpan = document.createElement("span");
+          timeSpan.className = "msg-time";
+          timeSpan.textContent = UI.formatTime(node.createdAt);
+          roleRow.appendChild(timeSpan);
+        }
+
+        const bodyEl = document.createElement("div");
+        bodyEl.className = "msg-model-body";
+        bodyEl.dataset.role = "model-body";
+        bodyEl.innerHTML = buildModelBodyHtml(node, isCurrStream);
+
+        article.appendChild(roleRow);
+        article.appendChild(bodyEl);
+
+        if (!isCurrStream) {
+          const actionsWrap = document.createElement("div");
+          actionsWrap.innerHTML = buildMessageActionsHtml(conv, node, false);
+          if (actionsWrap.firstElementChild) {
+            article.appendChild(actionsWrap.firstElementChild);
+          }
+        }
+      }
+
+      fragment.appendChild(article);
+    }
+
+    container.innerHTML = "";
+    container.appendChild(fragment);
+    updateScrollBottomBtn();
+  }
+
+  /** Cập nhật nhanh DOM của riêng bong bóng AI đang stream (tránh re-render cả danh sách) */
+  function patchStreamingNode(node) {
+    const bodyEl = $(`.msg[data-msg-id="${CSS.escape(node.id)}"] [data-role="model-body"]`);
+    if (!bodyEl) {
+      renderMessages();
+      return;
+    }
+
+    // Lưu trạng thái mở/đóng khối thought để không bị thu lại khi stream
+    const wasThoughtOpen = Boolean($(".thought-block.is-open", bodyEl));
+    bodyEl.innerHTML = buildModelBodyHtml(node, true);
+    if (wasThoughtOpen) {
+      const tb = $(".thought-block", bodyEl);
+      if (tb) tb.classList.add("is-open");
+    }
+
+    if (state.autoScroll) {
+      scrollToBottom(false);
+    } else {
+      updateScrollBottomBtn();
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // CUỘN TỰ ĐỘNG THÔNG MINH
+  // --------------------------------------------------------------------------
+  function getDistanceFromBottom() {
+    const el = $("#messages-container");
+    return el.scrollHeight - el.scrollTop - el.clientHeight;
+  }
+
+  function scrollToBottom(smooth = true) {
+    const el = $("#messages-container");
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? "smooth" : "auto",
+    });
+    state.autoScroll = true;
+    updateScrollBottomBtn();
+  }
+
+  function updateScrollBottomBtn() {
+    const btn = $("#btn-scroll-bottom");
+    const dist = getDistanceFromBottom();
+    btn.classList.toggle("is-visible", dist > 140);
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. SIDEBAR DRAWER & QUẢN LÝ HỘI THOẠI / NHÂN VẬT
+  // --------------------------------------------------------------------------
+
+  function openDrawer() {
+    renderDrawerContent();
+    $("#drawer-backdrop").classList.add("is-open");
+    $("#sidebar-drawer").classList.add("is-open");
+    $("#sidebar-drawer").setAttribute("aria-hidden", "false");
+  }
+
+  function closeDrawer() {
+    $("#drawer-backdrop").classList.remove("is-open");
+    $("#sidebar-drawer").classList.remove("is-open");
+    $("#sidebar-drawer").setAttribute("aria-hidden", "true");
+  }
+
+  function renderDrawerContent() {
+    const isChatsTab = state.drawerTab === "chats";
+    $("#tab-chats").classList.toggle("is-active", isChatsTab);
+    $("#tab-chats").setAttribute("aria-selected", String(isChatsTab));
+    $("#tab-characters").classList.toggle("is-active", !isChatsTab);
+    $("#tab-characters").setAttribute("aria-selected", String(!isChatsTab));
+
+    $("#drawer-search-wrap").classList.toggle("hidden", !isChatsTab);
+    $("#drawer-chats-panel").classList.toggle("hidden", !isChatsTab);
+    $("#drawer-characters-panel").classList.toggle("hidden", isChatsTab);
+
+    if (isChatsTab) renderChatsList();
+    else renderCharactersTab();
+  }
+
+  function renderChatsList() {
+    const panel = $("#drawer-chats-panel");
+    const q = state.searchQuery.trim().toLowerCase();
+
+    const filtered = state.conversations.filter((c) => {
+      if (!q) return true;
+      const char = getCharacterById(c.characterId);
+      return (
+        (c.title || "").toLowerCase().includes(q) ||
+        (char?.name || "").toLowerCase().includes(q)
+      );
+    });
+
+    if (!filtered.length) {
+      panel.innerHTML = `<div class="drawer-empty">${q ? "Không tìm thấy cuộc trò chuyện nào." : "Chưa có cuộc trò chuyện nào."}</div>`;
+      return;
+    }
+
+    // Gom nhóm theo thời gian (Hôm nay / Hôm qua / 7 ngày qua / Cũ hơn)
+    const groups = new Map();
+    for (const conv of filtered) {
+      const label = UI.getDateGroupLabel(conv.updatedAt || conv.createdAt || Date.now());
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push(conv);
+    }
+
+    panel.innerHTML = "";
+    for (const [groupLabel, items] of groups.entries()) {
+      const header = document.createElement("div");
+      header.className = "group-label";
+      header.textContent = groupLabel;
+      panel.appendChild(header);
+
+      for (const conv of items) {
+        const char = getCharacterById(conv.characterId);
+        const item = document.createElement("div");
+        item.className = `chat-list-item ${conv.id === state.activeChatId ? "is-active" : ""}`;
+        item.dataset.chatId = conv.id;
+
+        const avatar = document.createElement("div");
+        avatar.className = "avatar avatar-sm";
+        UI.renderAvatarContent(avatar, char);
+
+        const msgCount = Object.keys(conv.nodes || {}).length;
+        const info = document.createElement("div");
+        info.className = "chat-list-info";
+        info.innerHTML = `
+          <div class="chat-list-title">${UI.escapeHtml(conv.title || "Đoạn chat mới")}</div>
+          <div class="chat-list-sub">${UI.escapeHtml(char ? char.name : "AI")} · ${msgCount} tin</div>
+        `;
+
+        const actions = document.createElement("div");
+        actions.className = "chat-list-actions";
+        actions.innerHTML = `
+          <button type="button" class="icon-btn icon-btn-sm" data-chat-action="rename" data-chat-id="${UI.escapeHtml(conv.id)}" aria-label="Đổi tên hội thoại">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn icon-btn-sm" data-chat-action="delete" data-chat-id="${UI.escapeHtml(conv.id)}" aria-label="Xóa hội thoại">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            </svg>
+          </button>
+        `;
+
+        item.appendChild(avatar);
+        item.appendChild(info);
+        item.appendChild(actions);
+        panel.appendChild(item);
+      }
+    }
+  }
+
+  function renderCharactersTab() {
+    const panel = $("#drawer-characters-panel");
+    panel.innerHTML = "";
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn btn-secondary btn-block";
+    addBtn.style.marginBottom = "12px";
+    addBtn.innerHTML = `+ Tạo nhân vật mới`;
+    addBtn.addEventListener("click", () => {
+      closeDrawer();
+      openCharacterEditor(null);
+    });
+    panel.appendChild(addBtn);
+
+    for (const char of state.characters) {
+      const card = document.createElement("div");
+      card.className = "char-card";
+
+      const avatar = document.createElement("div");
+      avatar.className = "avatar";
+      UI.renderAvatarContent(avatar, char);
+
+      const info = document.createElement("div");
+      info.className = "char-card-info";
+      info.innerHTML = `
+        <div class="char-card-name">${UI.escapeHtml(char.name)}</div>
+        <div class="char-card-desc">${UI.escapeHtml(char.description || char.systemPrompt || "Chưa có mô tả")}</div>
+      `;
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "icon-btn icon-btn-sm";
+      editBtn.setAttribute("aria-label", `Sửa nhân vật ${char.name}`);
+      editBtn.innerHTML = `
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+        </svg>
+      `;
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeDrawer();
+        openCharacterEditor(char);
+      });
+
+      card.addEventListener("click", async () => {
+        closeDrawer();
+        await startNewChatWithCharacter(char.id);
+      });
+
+      card.appendChild(avatar);
+      card.appendChild(info);
+      card.appendChild(editBtn);
+      panel.appendChild(card);
+    }
+  }
+
+  /** Mở Bottom Sheet chọn nhân vật khi bấm "New Chat" */
+  function openNewChatPicker() {
+    closeDrawer();
+    const list = $("#picker-character-list");
+    list.innerHTML = "";
+
+    for (const char of state.characters) {
+      const card = document.createElement("div");
+      card.className = "char-card";
+
+      const avatar = document.createElement("div");
+      avatar.className = "avatar";
+      UI.renderAvatarContent(avatar, char);
+
+      const info = document.createElement("div");
+      info.className = "char-card-info";
+      info.innerHTML = `
+        <div class="char-card-name">${UI.escapeHtml(char.name)}</div>
+        <div class="char-card-desc">${UI.escapeHtml(char.description || char.systemPrompt || "")}</div>
+      `;
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "icon-btn icon-btn-sm";
+      editBtn.setAttribute("aria-label", `Chỉnh sửa ${char.name}`);
+      editBtn.innerHTML = `
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="19" r="1.5"/>
+        </svg>
+      `;
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        UI.closeSheet("sheet-picker");
+        openCharacterEditor(char);
+      });
+
+      card.addEventListener("click", async () => {
+        UI.closeSheet("sheet-picker");
+        await startNewChatWithCharacter(char.id);
+      });
+
+      card.appendChild(avatar);
+      card.appendChild(info);
+      card.appendChild(editBtn);
+      list.appendChild(card);
+    }
+
+    UI.openSheet("sheet-picker");
+  }
+
+  async function startNewChatWithCharacter(characterId) {
+    if (state.isStreaming) stopGenerating();
+    const conv = createConversationObject(characterId);
+    await persistConversation(conv);
+    state.activeChatId = conv.id;
+    Storage.saveActiveChatId(conv.id);
+    renderAll();
+    scrollToBottom(false);
+    setTimeout(() => $("#composer-input").focus(), 160);
+  }
+
+  async function switchConversation(chatId) {
+    if (chatId === state.activeChatId) {
+      closeDrawer();
+      return;
+    }
+    if (state.isStreaming) stopGenerating();
+    state.activeChatId = chatId;
+    Storage.saveActiveChatId(chatId);
+    closeDrawer();
+    renderAll();
+    scrollToBottom(false);
+  }
+
+  async function renameConversation(chatId) {
+    const conv = state.conversations.find((c) => c.id === chatId);
+    if (!conv) return;
+    const newTitle = await UI.showDialog({
+      title: "Đổi tên cuộc trò chuyện",
+      inputMode: true,
+      inputValue: conv.title || "",
+      inputPlaceholder: "Nhập tên mới...",
+      confirmText: "Lưu",
+      cancelText: "Hủy",
+    });
+    if (!newTitle) return;
+    conv.title = newTitle.slice(0, 80);
+    await persistConversation(conv);
+    renderDrawerContent();
+    UI.toast("Đã đổi tên hội thoại.", "success");
+  }
+
+  async function deleteConversationById(chatId) {
+    const conv = state.conversations.find((c) => c.id === chatId);
+    if (!conv) return;
+    const confirmed = await UI.showDialog({
+      title: "Xóa cuộc trò chuyện?",
+      description: `"${conv.title || "Đoạn chat này"}" sẽ bị xóa vĩnh viễn khỏi thiết bị.`,
+      confirmText: "Xóa",
+      cancelText: "Hủy",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    if (state.isStreaming && state.streamingChatId === chatId) {
+      stopGenerating();
+    }
+
+    state.conversations = state.conversations.filter((c) => c.id !== chatId);
+    await Storage.deleteConversation(chatId);
+
+    if (state.activeChatId === chatId) {
+      if (state.conversations.length > 0) {
+        state.activeChatId = state.conversations[0].id;
+      } else {
+        const fresh = createConversationObject(state.characters[0]?.id);
+        await persistConversation(fresh);
+        state.activeChatId = fresh.id;
+      }
+      Storage.saveActiveChatId(state.activeChatId);
+    }
+
+    renderAll();
+    UI.toast("Đã xóa hội thoại.");
+  }
+
+  // --------------------------------------------------------------------------
+  // 4. CRUD NHÂN VẬT (Tạo / Sửa / Xóa / Upload Avatar)
+  // --------------------------------------------------------------------------
+
+  function renderCharAvatarEditor() {
+    const preview = $("#char-avatar-preview");
+    UI.renderAvatarContent(preview, state.charDraft);
+
+    $("#btn-char-avatar-clear").classList.toggle("hidden", !state.charDraft.avatarImage);
+
+    // Emoji grid
+    const emojiGrid = $("#char-emoji-grid");
+    emojiGrid.innerHTML = "";
+    for (const emoji of Config.AVATAR_EMOJIS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `emoji-choice ${!state.charDraft.avatarImage && state.charDraft.emoji === emoji ? "is-selected" : ""}`;
+      btn.textContent = emoji;
+      btn.addEventListener("click", () => {
+        state.charDraft.emoji = emoji;
+        state.charDraft.avatarImage = null;
+        renderCharAvatarEditor();
+      });
+      emojiGrid.appendChild(btn);
+    }
+
+    // Color row
+    const colorRow = $("#char-color-row");
+    colorRow.innerHTML = "";
+    for (const color of Config.AVATAR_COLORS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `color-swatch ${state.charDraft.color === color ? "is-selected" : ""}`;
+      btn.style.backgroundColor = color;
+      btn.setAttribute("aria-label", `Chọn màu ${color}`);
+      btn.addEventListener("click", () => {
+        state.charDraft.color = color;
+        renderCharAvatarEditor();
+      });
+      colorRow.appendChild(btn);
+    }
+  }
+
+  function openCharacterEditor(character) {
+    const isEdit = Boolean(character);
+    $("#sheet-character-title").textContent = isEdit ? "Chỉnh sửa nhân vật" : "Tạo nhân vật mới";
+    $("#char-edit-id").value = isEdit ? character.id : "";
+    $("#char-name-input").value = isEdit ? character.name : "";
+    $("#char-desc-input").value = isEdit ? character.description || "" : "";
+    $("#char-prompt-input").value = isEdit ? character.systemPrompt || "" : "";
+
+    state.charDraft = {
+      id: isEdit ? character.id : null,
+      emoji: isEdit ? character.emoji || "✦" : "🤖",
+      color: isEdit ? character.color || "#1a2e2b" : "#1a2e2b",
+      avatarImage: isEdit ? character.avatarImage || null : null,
+    };
+
+    // Cho phép xóa nếu còn nhiều hơn 1 nhân vật
+    $("#btn-char-delete").classList.toggle("hidden", !isEdit || state.characters.length <= 1);
+    renderCharAvatarEditor();
+    UI.openSheet("sheet-character");
+  }
+
+  async function handleSaveCharacter() {
+    const name = $("#char-name-input").value.trim();
+    const description = $("#char-desc-input").value.trim();
+    const systemPrompt = $("#char-prompt-input").value.trim();
+    const editId = $("#char-edit-id").value;
+
+    if (!name) {
+      UI.toast("Vui lòng nhập tên nhân vật.", "error");
+      $("#char-name-input").focus();
+      return;
+    }
+
+    const existing = editId ? state.characters.find((c) => c.id === editId) : null;
+    const charObj = {
+      id: editId || UI.uid("char"),
+      name,
+      description,
+      systemPrompt,
+      emoji: state.charDraft.emoji || "✦",
+      color: state.charDraft.color || "#1a2e2b",
+      avatarImage: state.charDraft.avatarImage || null,
+      isDefault: existing ? Boolean(existing.isDefault) : false,
+      createdAt: existing ? existing.createdAt || Date.now() : Date.now(),
+    };
+
+    await Storage.saveCharacter(charObj);
+
+    if (existing) {
+      const idx = state.characters.findIndex((c) => c.id === editId);
+      if (idx >= 0) state.characters[idx] = charObj;
+    } else {
+      state.characters.push(charObj);
+    }
+
+    UI.closeSheet("sheet-character");
+    renderAll();
+    UI.toast(existing ? "Đã cập nhật nhân vật." : "Đã tạo nhân vật mới!", "success");
+  }
+
+  async function handleDeleteCharacter() {
+    const editId = $("#char-edit-id").value;
+    if (!editId || state.characters.length <= 1) return;
+
+    const char = state.characters.find((c) => c.id === editId);
+    const confirmed = await UI.showDialog({
+      title: `Xóa "${char?.name || "nhân vật"}"?`,
+      description: "Các đoạn chat cũ dùng nhân vật này sẽ chuyển hiển thị sang nhân vật mặc định.",
+      confirmText: "Xóa",
+      cancelText: "Hủy",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    await Storage.deleteCharacter(editId);
+    state.characters = state.characters.filter((c) => c.id !== editId);
+    UI.closeSheet("sheet-character");
+    renderAll();
+    UI.toast("Đã xóa nhân vật.");
+  }
+
+  // --------------------------------------------------------------------------
+  // 5. GỬI TIN NHẮN, STREAMING, DỪNG TẠO, EDIT & REGENERATE
+  // --------------------------------------------------------------------------
+
+  function stopGenerating() {
+    if (!state.isStreaming) return;
+    if (state.abortController) {
+      state.abortController.abort();
+    }
+  }
+
+  async function handleSendMessage(customText = null) {
+    if (state.isStreaming) return;
+
+    const input = $("#composer-input");
+    const text = (customText !== null ? customText : input.value).trim();
+    if (!text) return;
+
+    let conv = getActiveChat();
+    if (!conv) {
+      conv = createConversationObject(state.characters[0]?.id);
+      state.activeChatId = conv.id;
+      Storage.saveActiveChatId(conv.id);
+    }
+
+    if (customText === null) {
+      input.value = "";
+      autoResizeComposer();
+    }
+
+    const parentId = conv.currentLeafId || null;
+    const isFirstMessage = Object.keys(conv.nodes || {}).length === 0;
+
+    // Tạo node tin nhắn của người dùng
+    const userNode = {
+      id: UI.uid("msg"),
+      parentId,
+      role: "user",
+      text,
+      createdAt: Date.now(),
+    };
+    conv.nodes[userNode.id] = userNode;
+    conv.currentLeafId = userNode.id;
+
+    // Tự đặt tiêu đề ngắn gọn từ tin nhắn đầu tiên
+    if (isFirstMessage || conv.title === "Đoạn chat mới") {
+      conv.title = text.replace(/\s+/g, " ").slice(0, 42) + (text.length > 42 ? "…" : "");
+    }
+
+    await persistConversation(conv);
+    await generateReplyForParent(conv, userNode.id);
+  }
+
+  /**
+   * Tạo node AI trả lời dưới parentId (userNode.id) và bắt đầu streaming.
+   * Dùng chung cho Send mới, Edit tạo nhánh mới, và Regenerate!
+   */
+  async function generateReplyForParent(conv, userParentId) {
+    const model = getEffectiveModel(conv);
+    const systemPrompt = getEffectiveSystemPrompt(conv);
+
+    // Tạo node AI rỗng trước để hiển thị typing indicator
+    const aiNode = {
+      id: UI.uid("msg"),
+      parentId: userParentId,
+      role: "model",
+      text: "",
+      thought: "",
+      model,
+      finishReason: "",
+      stopped: false,
+      error: null,
+      errorCode: null,
+      createdAt: Date.now() + 1,
+    };
+
+    conv.nodes[aiNode.id] = aiNode;
+    conv.currentLeafId = aiNode.id;
+    await persistConversation(conv);
+
+    // Lấy toàn bộ lịch sử nhánh hiện tại tính đến userParentId
+    const historyMessages = getActivePath(conv).filter((n) => n.id !== aiNode.id && !n.error);
+
+    // Bật trạng thái streaming
+    state.isStreaming = true;
+    state.streamingChatId = conv.id;
+    state.streamingNodeId = aiNode.id;
+    state.abortController = new AbortController();
+    state.autoScroll = true;
+
+    updateComposerButtons();
+    renderHeader();
+    renderMessages();
+    scrollToBottom(true);
+
+    let pendingPatch = false;
+    const schedulePatch = () => {
+      if (pendingPatch) return;
+      pendingPatch = true;
+      state.rafId = requestAnimationFrame(() => {
+        pendingPatch = false;
+        if (state.streamingNodeId === aiNode.id) {
+          patchStreamingNode(aiNode);
+        }
+      });
+    };
+
+    try {
+      const result = await API.streamGenerateContent({
+        apiKey: state.apiKey,
+        model,
+        messages: historyMessages,
+        systemPrompt,
+        temperature: state.settings.temperature,
+        maxOutputTokens: state.settings.maxOutputTokens,
+        signal: state.abortController.signal,
+        onChunk: ({ fullText, fullThought, finishReason }) => {
+          aiNode.text = fullText;
+          aiNode.thought = fullThought;
+          if (finishReason) aiNode.finishReason = finishReason;
+          schedulePatch();
+        },
+      });
+
+      aiNode.text = result.text;
+      aiNode.thought = result.thought;
+      aiNode.finishReason = result.finishReason || aiNode.finishReason;
+
+      if (!aiNode.text.trim()) {
+        aiNode.error = "AI không trả về nội dung văn bản nào. Bạn có thể bấm Thử lại.";
+      }
+    } catch (err) {
+      if (err.code === "ABORTED") {
+        // Người dùng bấm nút "Dừng tạo"
+        aiNode.stopped = true;
+        if (err.partialText && !aiNode.text) aiNode.text = err.partialText;
+        if (err.partialThought && !aiNode.thought) aiNode.thought = err.partialThought;
+      } else {
+        // Lỗi API hoặc mạng trong lúc tạo
+        if (err.partialText && !aiNode.text) aiNode.text = err.partialText;
+        if (err.partialThought && !aiNode.thought) aiNode.thought = err.partialThought;
+        aiNode.error = err.message || "Có lỗi xảy ra khi gọi Gemini API.";
+        aiNode.errorCode = err.code || "UNKNOWN";
+      }
+    } finally {
+      if (state.rafId) {
+        cancelAnimationFrame(state.rafId);
+        state.rafId = null;
+      }
+      state.isStreaming = false;
+      state.abortController = null;
+      state.streamingChatId = null;
+      state.streamingNodeId = null;
+
+      await persistConversation(conv);
+      updateComposerButtons();
+      renderMessages();
+      renderDrawerContent();
+      if (state.autoScroll) scrollToBottom(false);
+    }
+  }
+
+  /** Chỉnh sửa tin nhắn người dùng -> tạo nhánh anh em mới & gọi AI trả lời */
+  function openEditMessageSheet(msgId) {
+    const conv = getActiveChat();
+    const node = conv?.nodes?.[msgId];
+    if (!node || node.role !== "user") return;
+    if (state.isStreaming) {
+      UI.toast("Hãy đợi hoặc dừng phản hồi hiện tại trước khi sửa.");
+      return;
+    }
+
+    state.editingMessageId = msgId;
+    const ta = $("#edit-msg-textarea");
+    ta.value = node.text || "";
+    UI.openSheet("sheet-edit-msg");
+    setTimeout(() => ta.focus(), 140);
+  }
+
+  async function confirmEditMessage() {
+    const conv = getActiveChat();
+    const origNode = conv?.nodes?.[state.editingMessageId];
+    const newText = $("#edit-msg-textarea").value.trim();
+
+    if (!conv || !origNode || !newText) {
+      UI.toast("Nội dung tin nhắn không được để trống.", "error");
+      return;
+    }
+
+    UI.closeSheet("sheet-edit-msg");
+
+    // Tạo sibling user node có cùng parentId -> bảo toàn 100% nhánh cũ
+    const branchNode = {
+      id: UI.uid("msg"),
+      parentId: origNode.parentId || null,
+      role: "user",
+      text: newText,
+      createdAt: Date.now(),
+    };
+    conv.nodes[branchNode.id] = branchNode;
+    conv.currentLeafId = branchNode.id;
+    await persistConversation(conv);
+
+    await generateReplyForParent(conv, branchNode.id);
+  }
+
+  /** Tạo lại câu trả lời AI (tạo nhánh mới dưới cùng tin nhắn người dùng cha) */
+  async function regenerateMessage(msgId) {
+    if (state.isStreaming) return;
+    const conv = getActiveChat();
+    const node = conv?.nodes?.[msgId];
+    if (!conv || !node || node.role !== "model" || !node.parentId) return;
+
+    await generateReplyForParent(conv, node.parentId);
+  }
+
+  /** Chuyển giữa các nhánh anh em (< 1 / 2 >) */
+  async function switchBranch(msgId, direction) {
+    const conv = getActiveChat();
+    if (!conv) return;
+    const siblings = getSiblings(conv, msgId);
+    const idx = siblings.findIndex((s) => s.id === msgId);
+    const target = siblings[idx + direction];
+    if (!target) return;
+
+    conv.currentLeafId = findNewestLeaf(conv, target.id);
+    await persistConversation(conv);
+    renderMessages();
+  }
+
+  // --------------------------------------------------------------------------
+  // 6. CÀI ĐẶT AI & DANH SÁCH MODEL
+  // --------------------------------------------------------------------------
+
+  function populateModelSelect() {
+    const select = $("#setting-model-select");
+    const customInput = $("#setting-custom-model");
+    const models = state.models.length ? state.models : Config.FALLBACK_MODELS;
+
+    select.innerHTML = "";
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.displayName || m.id;
+      select.appendChild(opt);
+    }
+
+    const customOpt = document.createElement("option");
+    customOpt.value = "__custom__";
+    customOpt.textContent = "Tự nhập mã model...";
+    select.appendChild(customOpt);
+
+    const hasCurrent = models.some((m) => m.id === state.settings.model);
+    if (hasCurrent) {
+      select.value = state.settings.model;
+      customInput.classList.add("hidden");
+    } else {
+      select.value = "__custom__";
+      customInput.value = state.settings.model;
+      customInput.classList.remove("hidden");
+    }
+
+    $("#setting-model-count").textContent = `${models.length} model`;
+  }
+
+  function openSettingsSheet() {
+    closeDrawer();
+    const conv = getActiveChat();
+    const char = getCharacterById(conv?.characterId);
+
+    // System prompt của cuộc trò chuyện này
+    const chatPromptEl = $("#setting-chat-system-prompt");
+    const hintEl = $("#setting-chat-prompt-hint");
+    chatPromptEl.value = getEffectiveSystemPrompt(conv);
+    hintEl.textContent =
+      conv && typeof conv.customSystemPrompt === "string"
+        ? "Đang dùng System Prompt tùy chỉnh riêng cho đoạn chat này."
+        : `Đang kế thừa từ nhân vật "${char ? char.name : "Mặc định"}".`;
+
+    // Model & tham số
+    populateModelSelect();
+    const temp = state.settings.temperature ?? 0.7;
+    $("#setting-temperature").value = temp;
+    $("#setting-temperature-val").textContent = Number(temp).toFixed(2);
+
+    const maxTok = state.settings.maxOutputTokens ?? 4096;
+    $("#setting-max-tokens").value = Math.min(8192, maxTok);
+    $("#setting-max-tokens-num").value = maxTok;
+    $("#setting-max-tokens-val").textContent = String(maxTok);
+
+    $("#setting-default-prompt").value = state.settings.defaultSystemPrompt || "";
+
+    const enterSwitch = $("#toggle-enter-send");
+    enterSwitch.classList.toggle("is-on", Boolean(state.settings.enterToSend));
+    enterSwitch.setAttribute("aria-checked", String(Boolean(state.settings.enterToSend)));
+
+    $("#settings-key-mask").textContent = UI.maskKey(state.apiKey);
+
+    UI.openSheet("sheet-settings");
+  }
+
+  async function handleRefreshModels() {
+    const btn = $("#btn-refresh-models");
+    btn.disabled = true;
+    UI.toast("Đang tải danh sách model...");
+    try {
+      const models = await API.verifyKeyAndFetchModels(state.apiKey);
+      state.models = models;
+      Storage.saveCachedModels(models);
+      populateModelSelect();
+      UI.toast(`Đã cập nhật ${models.length} model!`, "success");
+    } catch (err) {
+      UI.toast(err.message || "Không thể tải danh sách model.", "error", 3600);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleSaveSettings() {
+    const selectVal = $("#setting-model-select").value;
+    const chosenModel =
+      selectVal === "__custom__"
+        ? $("#setting-custom-model").value.trim() || Config.DEFAULT_SETTINGS.model
+        : selectVal;
+
+    const temp = Math.min(2, Math.max(0, parseFloat($("#setting-temperature").value) || 0.7));
+    const maxTok = Math.min(
+      65536,
+      Math.max(64, parseInt($("#setting-max-tokens-num").value, 10) || 4096)
+    );
+    const defaultPrompt = $("#setting-default-prompt").value.trim();
+    const enterToSend = $("#toggle-enter-send").classList.contains("is-on");
+
+    state.settings = {
+      model: chosenModel,
+      temperature: temp,
+      maxOutputTokens: maxTok,
+      defaultSystemPrompt: defaultPrompt,
+      enterToSend,
+    };
+    Storage.saveSettings(state.settings);
+
+    // Cập nhật model & custom system prompt riêng cho cuộc trò chuyện đang mở
+    const conv = getActiveChat();
+    if (conv) {
+      conv.model = chosenModel;
+      const chatPromptVal = $("#setting-chat-system-prompt").value.trim();
+      const charPrompt = (getCharacterById(conv.characterId)?.systemPrompt || "").trim();
+      conv.customSystemPrompt = chatPromptVal === charPrompt ? null : chatPromptVal;
+      await persistConversation(conv);
+    }
+
+    updateComposerHint();
+    renderHeader();
+    UI.closeSheet("sheet-settings");
+    UI.toast("Đã lưu cài đặt AI!", "success");
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. XUẤT / NHẬP DỮ LIỆU (JSON & MARKDOWN)
+  // --------------------------------------------------------------------------
+
+  function openDataSheet() {
+    closeDrawer();
+    const totalMsgs = state.conversations.reduce(
+      (sum, c) => sum + Object.keys(c.nodes || {}).length,
+      0
+    );
+    $("#data-stats").textContent = `Hiện có ${state.conversations.length} hội thoại (${totalMsgs} tin nhắn) và ${state.characters.length} nhân vật lưu cục bộ trên máy.`;
+    UI.openSheet("sheet-data");
+  }
+
+  function handleExportMarkdown() {
+    const conv = getActiveChat();
+    if (!conv) return;
+    const msgs = getActivePath(conv);
+    const char = getCharacterById(conv.characterId);
+    const md = Storage.formatConversationToMarkdown(conv, msgs, char);
+    const safeName = (conv.title || "chat").replace(/[^\p{L}\p{N}_-]+/gu, "_").slice(0, 40);
+    UI.downloadFile(`${safeName}.md`, md, "text/markdown;charset=utf-8");
+    UI.toast("Đã xuất file Markdown!", "success");
+  }
+
+  function handleExportJson() {
+    const payload = Storage.buildBackupPayload(
+      state.conversations,
+      state.characters,
+      state.settings
+    );
+    const stamp = new Date().toISOString().slice(0, 10);
+    UI.downloadFile(`gemini-chat-backup-${stamp}.json`, payload, "application/json;charset=utf-8");
+    UI.toast("Đã xuất file sao lưu JSON!", "success");
+  }
+
+  async function handleImportJson(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const imported = Storage.parseBackupPayload(text);
+
+      // Gộp nhân vật (ghi đè nếu trùng ID)
+      let charCount = 0;
+      for (const ch of imported.characters) {
+        await Storage.saveCharacter(ch);
+        const idx = state.characters.findIndex((x) => x.id === ch.id);
+        if (idx >= 0) state.characters[idx] = ch;
+        else state.characters.push(ch);
+        charCount++;
+      }
+
+      // Gộp hội thoại
+      let chatCount = 0;
+      for (const c of imported.conversations) {
+        await Storage.saveConversation(c);
+        const idx = state.conversations.findIndex((x) => x.id === c.id);
+        if (idx >= 0) state.conversations[idx] = c;
+        else state.conversations.push(c);
+        chatCount++;
+      }
+      state.conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+      renderAll();
+      UI.closeSheet("sheet-data");
+      UI.toast(`Đã nhập ${chatCount} hội thoại và ${charCount} nhân vật!`, "success", 3200);
+    } catch (err) {
+      UI.toast(err.message || "Không thể nhập tệp JSON.", "error", 3600);
+    }
+  }
+
+  async function handleClearAllChats() {
+    const confirmed = await UI.showDialog({
+      title: "Xóa toàn bộ lịch sử chat?",
+      description:
+        "Tất cả các cuộc trò chuyện trên thiết bị này sẽ bị xóa vĩnh viễn. Nhân vật và API Key vẫn được giữ lại.",
+      confirmText: "Xóa hết",
+      cancelText: "Hủy",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    stopGenerating();
+    await Storage.clearAllConversations();
+    state.conversations = [];
+    const fresh = createConversationObject(state.characters[0]?.id);
+    await persistConversation(fresh);
+    state.activeChatId = fresh.id;
+    Storage.saveActiveChatId(fresh.id);
+    UI.closeSheet("sheet-data");
+    renderAll();
+    UI.toast("Đã xóa toàn bộ lịch sử trò chuyện.");
+  }
+
+  // --------------------------------------------------------------------------
+  // 8. CỬ CHỈ VUỐT MỞ/ĐÓNG DRAWER TRÊN ĐIỆN THOẠI
+  // --------------------------------------------------------------------------
+  function setupSwipeGestures() {
+    let startX = 0;
+    let startY = 0;
+    let tracking = false;
+
+    document.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 1) return;
+        const gateVisible = !$("#auth-gate").classList.contains("hidden");
+        const sheetOpen = Boolean($(".sheet-overlay.is-open"));
+        if (gateVisible || sheetOpen) return;
+
+        const touch = e.touches[0];
+        const drawerOpen = $("#sidebar-drawer").classList.contains("is-open");
+
+        // Vuốt từ mép trái (<= 24px) để mở, hoặc đang mở thì vuốt trái để đóng
+        if ((!drawerOpen && touch.clientX <= 24) || drawerOpen) {
+          startX = touch.clientX;
+          startY = touch.clientY;
+          tracking = true;
+        }
+      },
+      { passive: true }
+    );
+
+    document.addEventListener(
+      "touchend",
+      (e) => {
+        if (!tracking) return;
+        tracking = false;
+        const touch = e.changedTouches[0];
+        const dx = touch.clientX - startX;
+        const dy = Math.abs(touch.clientY - startY);
+        if (dy > 55) return; // Người dùng đang cuộn dọc
+
+        const drawerOpen = $("#sidebar-drawer").classList.contains("is-open");
+        if (!drawerOpen && dx > 65) openDrawer();
+        else if (drawerOpen && dx < -65) closeDrawer();
+      },
+      { passive: true }
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 9. GẮN TOÀN BỘ SỰ KIỆN GIAO DIỆN
+  // --------------------------------------------------------------------------
+  function bindEvents() {
+    // --- Auth Gate ---
+    $("#auth-form").addEventListener("submit", handleAuthSubmit);
+    $("#auth-toggle-key").addEventListener("click", () => {
+      const input = $("#auth-key-input");
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      $("#auth-eye-open").classList.toggle("hidden", show);
+      $("#auth-eye-off").classList.toggle("hidden", !show);
+      $("#auth-toggle-key").setAttribute("aria-pressed", String(show));
+    });
+
+    // --- Header ---
+    $("#btn-open-drawer").addEventListener("click", openDrawer);
+    $("#btn-close-drawer").addEventListener("click", closeDrawer);
+    $("#drawer-backdrop").addEventListener("click", closeDrawer);
+    $("#btn-header-new-chat").addEventListener("click", openNewChatPicker);
+    $("#btn-header-settings").addEventListener("click", openSettingsSheet);
+    $("#btn-header-open-settings").addEventListener("click", openSettingsSheet);
+
+    // --- Drawer ---
+    $("#btn-drawer-new-chat").addEventListener("click", openNewChatPicker);
+    $("#tab-chats").addEventListener("click", () => {
+      state.drawerTab = "chats";
+      renderDrawerContent();
+    });
+    $("#tab-characters").addEventListener("click", () => {
+      state.drawerTab = "characters";
+      renderDrawerContent();
+    });
+    $("#drawer-search-input").addEventListener("input", (e) => {
+      state.searchQuery = e.target.value;
+      renderChatsList();
+    });
+    $("#drawer-chats-panel").addEventListener("click", (e) => {
+      const actionBtn = e.target.closest("[data-chat-action]");
+      if (actionBtn) {
+        e.stopPropagation();
+        const id = actionBtn.dataset.chatId;
+        if (actionBtn.dataset.chatAction === "rename") renameConversation(id);
+        if (actionBtn.dataset.chatAction === "delete") deleteConversationById(id);
+        return;
+      }
+      const item = e.target.closest("[data-chat-id]");
+      if (item) switchConversation(item.dataset.chatId);
+    });
+
+    $("#btn-open-data-sheet").addEventListener("click", openDataSheet);
+    $("#btn-drawer-settings").addEventListener("click", openSettingsSheet);
+    $("#btn-drawer-logout").addEventListener("click", handleLogout);
+
+    // --- Composer ---
+    const composerInput = $("#composer-input");
+    composerInput.addEventListener("input", autoResizeComposer);
+    composerInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && state.settings.enterToSend && !e.isComposing) {
+        e.preventDefault();
+        handleSendMessage();
+      }
+    });
+    $("#btn-send-message").addEventListener("click", () => handleSendMessage());
+    $("#btn-stop-generating").addEventListener("click", stopGenerating);
+
+    // --- Cuộn & nút "Xuống cuối" ---
+    const msgContainer = $("#messages-container");
+    msgContainer.addEventListener(
+      "scroll",
+      () => {
+        state.autoScroll = getDistanceFromBottom() < 120;
+        updateScrollBottomBtn();
+      },
+      { passive: true }
+    );
+    $("#btn-scroll-bottom").addEventListener("click", () => scrollToBottom(true));
+
+    // --- Click delegation bên trong danh sách tin nhắn ---
+    msgContainer.addEventListener("click", async (e) => {
+      // Quick prompt ở màn hình trống
+      const quickBtn = e.target.closest("[data-quick-prompt]");
+      if (quickBtn) {
+        await handleSendMessage(quickBtn.dataset.quickPrompt);
+        return;
+      }
+
+      // Copy code trong block code
+      const codeCopyBtn = e.target.closest(".code-copy-btn");
+      if (codeCopyBtn) {
+        const block = codeCopyBtn.closest(".code-block");
+        const codeEl = block?.querySelector("pre code");
+        if (codeEl) {
+          const ok = await UI.copyText(codeEl.textContent || "");
+          if (ok) {
+            const label = codeCopyBtn.querySelector("span");
+            codeCopyBtn.classList.add("is-copied");
+            if (label) label.textContent = "Đã copy!";
+            setTimeout(() => {
+              codeCopyBtn.classList.remove("is-copied");
+              if (label) label.textContent = "Copy code";
+            }, 1600);
+          }
+        }
+        return;
+      }
+
+      // Đóng/mở khối Thinking
+      const thoughtToggle = e.target.closest(".thought-toggle");
+      if (thoughtToggle) {
+        const block = thoughtToggle.closest(".thought-block");
+        const isOpen = block.classList.toggle("is-open");
+        thoughtToggle.setAttribute("aria-expanded", String(isOpen));
+        return;
+      }
+
+      // Action buttons trên từng tin nhắn
+      const actBtn = e.target.closest("[data-action]");
+      if (!actBtn) return;
+      const action = actBtn.dataset.action;
+      const msgId = actBtn.dataset.msgId;
+
+      if (action === "copy-msg") {
+        const conv = getActiveChat();
+        const node = conv?.nodes?.[msgId];
+        if (node && (await UI.copyText(node.text || ""))) {
+          const span = actBtn.querySelector("span");
+          actBtn.classList.add("is-copied");
+          if (span) span.textContent = "Đã copy";
+          setTimeout(() => {
+            actBtn.classList.remove("is-copied");
+            if (span) span.textContent = "Copy";
+          }, 1500);
+        }
+      } else if (action === "edit-msg") {
+        openEditMessageSheet(msgId);
+      } else if (action === "regenerate") {
+        regenerateMessage(msgId);
+      } else if (action === "branch-prev") {
+        switchBranch(msgId, -1);
+      } else if (action === "branch-next") {
+        switchBranch(msgId, 1);
+      } else if (action === "open-change-key") {
+        $("#change-key-alert").classList.add("hidden");
+        $("#change-key-input").value = "";
+        UI.openSheet("sheet-change-key");
+      }
+    });
+
+    // --- Đóng Bottom Sheets (click overlay hoặc nút đóng) ---
+    $$("[data-close-sheet]").forEach((btn) => {
+      btn.addEventListener("click", () => UI.closeSheet(btn.dataset.closeSheet));
+    });
+    $$(".sheet-overlay").forEach((overlay) => {
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) overlay.classList.remove("is-open");
+      });
+    });
+
+    // --- Picker & Character Editor ---
+    $("#btn-picker-create-char").addEventListener("click", () => {
+      UI.closeSheet("sheet-picker");
+      openCharacterEditor(null);
+    });
+    $("#btn-char-save").addEventListener("click", handleSaveCharacter);
+    $("#btn-char-delete").addEventListener("click", handleDeleteCharacter);
+    $("#btn-char-avatar-clear").addEventListener("click", () => {
+      state.charDraft.avatarImage = null;
+      renderCharAvatarEditor();
+    });
+    $("#char-avatar-upload").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      try {
+        const dataUrl = await UI.compressAvatarImage(file, 160);
+        state.charDraft.avatarImage = dataUrl;
+        renderCharAvatarEditor();
+      } catch (err) {
+        UI.toast(err.message || "Không thể xử lý ảnh đại diện.", "error");
+      }
+    });
+
+    // --- Edit message sheet ---
+    $("#btn-confirm-edit-msg").addEventListener("click", confirmEditMessage);
+
+    // --- Settings sheet ---
+    $("#setting-model-select").addEventListener("change", (e) => {
+      const isCustom = e.target.value === "__custom__";
+      $("#setting-custom-model").classList.toggle("hidden", !isCustom);
+      if (isCustom) $("#setting-custom-model").focus();
+    });
+    $("#btn-refresh-models").addEventListener("click", handleRefreshModels);
+    $("#setting-temperature").addEventListener("input", (e) => {
+      $("#setting-temperature-val").textContent = Number(e.target.value).toFixed(2);
+    });
+    $("#setting-max-tokens").addEventListener("input", (e) => {
+      $("#setting-max-tokens-num").value = e.target.value;
+      $("#setting-max-tokens-val").textContent = e.target.value;
+    });
+    $("#setting-max-tokens-num").addEventListener("input", (e) => {
+      const val = e.target.value;
+      $("#setting-max-tokens-val").textContent = val || "0";
+      if (Number(val) <= 8192) $("#setting-max-tokens").value = val;
+    });
+    $("#toggle-enter-send").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const isOn = btn.classList.toggle("is-on");
+      btn.setAttribute("aria-checked", String(isOn));
+    });
+    $("#btn-reset-chat-prompt").addEventListener("click", () => {
+      const conv = getActiveChat();
+      const char = getCharacterById(conv?.characterId);
+      $("#setting-chat-system-prompt").value = char?.systemPrompt || state.settings.defaultSystemPrompt || "";
+      $("#setting-chat-prompt-hint").textContent = "Đã điền lại prompt gốc — bấm Lưu cài đặt để áp dụng.";
+    });
+    $("#btn-save-settings").addEventListener("click", handleSaveSettings);
+    $("#btn-change-key").addEventListener("click", () => {
+      UI.closeSheet("sheet-settings");
+      $("#change-key-alert").classList.add("hidden");
+      $("#change-key-input").value = "";
+      UI.openSheet("sheet-change-key");
+    });
+    $("#btn-settings-logout").addEventListener("click", handleLogout);
+
+    // --- Change Key sheet ---
+    $("#change-key-toggle").addEventListener("click", () => {
+      const inp = $("#change-key-input");
+      inp.type = inp.type === "password" ? "text" : "password";
+    });
+    $("#btn-confirm-change-key").addEventListener("click", handleChangeKeySubmit);
+
+    // --- Data Export/Import sheet ---
+    $("#btn-export-chat-md").addEventListener("click", handleExportMarkdown);
+    $("#btn-export-all-json").addEventListener("click", handleExportJson);
+    $("#input-import-json").addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (file) handleImportJson(file);
+    });
+    $("#btn-clear-all-chats").addEventListener("click", handleClearAllChats);
+
+    // Phím Escape đóng nhanh sheet/drawer
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        UI.closeAllSheets();
+        closeDrawer();
+      }
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 10. KHỞI ĐỘNG ỨNG DỤNG
+  // --------------------------------------------------------------------------
+  async function init() {
+    setupMobileViewport();
+    setupSwipeGestures();
+    bindEvents();
+
+    // Tải cài đặt, model cache, nhân vật và hội thoại từ bộ nhớ cục bộ
+    state.settings = Storage.getSettings();
+    const cachedModels = Storage.getCachedModels();
+    state.models = cachedModels.length ? cachedModels : [...Config.FALLBACK_MODELS];
+    state.characters = await Storage.loadCharacters();
+    state.conversations = await Storage.loadConversations();
+
+    // Kiểm tra API Key đã lưu trong localStorage
+    const savedKey = Storage.getApiKey();
+    if (!savedKey) {
+      showAuthGate();
+      return;
+    }
+
+    state.apiKey = savedKey;
+    await enterMainApp();
+
+    // Làm mới danh sách model & kiểm tra lại hiệu lực key ở nền (không chặn trải nghiệm F5)
+    API.verifyKeyAndFetchModels(savedKey)
+      .then((models) => {
+        state.models = models;
+        Storage.saveCachedModels(models);
+        ensureValidSelectedModel();
+      })
+      .catch((err) => {
+        if (err.code === "INVALID_KEY") {
+          UI.toast("API Key đã lưu không còn hợp lệ. Vui lòng đăng nhập lại.", "error", 4500);
+          Storage.clearApiKey();
+          state.apiKey = "";
+          showAuthGate(err.message);
+        }
+      });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

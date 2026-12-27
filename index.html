@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#0c0e11" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Ứng dụng web Chat AI Gemini tối giản, ưu tiên di động, chế độ tối, hỗ trợ streaming, nhân vật tùy chỉnh và lưu trữ cục bộ an toàn." />
+  <title>Gemini Chat — Di động</title>
+
+  <!-- Favicon SVG gọn nhẹ -->
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='14' fill='%2313161b'/%3E%3Cpath d='M24 10c1.4 8.2 5.8 12.6 14 14-8.2 1.4-12.6 5.8-14 14-1.4-8.2-5.8-12.6-14-14 8.2-1.4 12.6-5.8 14-14z' fill='%232dd4bf'/%3E%3C/svg%3E" />
+
+  <!-- Google Fonts: Be Vietnam Pro (dấu tiếng Việt sắc nét) + JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <!-- Thư viện Syntax Highlighting (highlight.js Dark) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+
+  <!-- Styles ứng dụng -->
+  <link rel="stylesheet" href="styles/tokens.css" />
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+
+  <!-- ======================================================================
+       1. CỔNG XÁC THỰC API KEY (Bắt buộc trước khi vào ứng dụng chính)
+       ====================================================================== -->
+  <section id="auth-gate" class="auth-gate" aria-label="Xác thực Gemini API Key">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 2c.9 5.3 3.7 8.1 9 9-5.3.9-8.1 3.7-9 9-.9-5.3-3.7-8.1-9-9 5.3-.9 8.1-3.7 9-9z" />
+          </svg>
+        </div>
+        <h1 class="auth-title">Gemini Chat</h1>
+        <p class="auth-subtitle">Nhập Gemini API Key của bạn để xác thực trực tiếp với Google trước khi bắt đầu trò chuyện.</p>
+      </div>
+
+      <form id="auth-form" class="auth-form" novalidate>
+        <div class="field-group">
+          <label for="auth-key-input" class="field-label">
+            <span>Gemini API Key</span>
+          </label>
+          <div class="input-password-wrap">
+            <input
+              id="auth-key-input"
+              type="password"
+              class="input-box"
+              placeholder="AIzaSy..."
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              required
+            />
+            <button
+              id="auth-toggle-key"
+              type="button"
+              class="input-eye-btn"
+              aria-label="Hiện hoặc ẩn API Key"
+              aria-pressed="false"
+            >
+              <svg id="auth-eye-open" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <svg id="auth-eye-off" class="hidden" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+                <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+                <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+                <line x1="2" y1="2" x2="22" y2="22" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="auth-alert" class="alert-box alert-error hidden" role="alert">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+          <span id="auth-alert-text"></span>
+        </div>
+
+        <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block">
+          <span id="auth-submit-spinner" class="spinner hidden" aria-hidden="true"></span>
+          <span id="auth-submit-label">Kiểm tra &amp; Đăng nhập</span>
+        </button>
+      </form>
+
+      <div class="auth-footer-note">
+        <span>Key chỉ lưu cục bộ trên trình duyệt này và gửi thẳng đến máy chủ Google Gemini.</span>
+        <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+          Lấy API Key miễn phí tại Google AI Studio
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 17 17 7" />
+            <path d="M7 7h10v10" />
+          </svg>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================================
+       2. GIAO DIỆN CHAT CHÍNH (Mobile-First Shell)
+       ====================================================================== -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Top Header -->
+    <header class="chat-header">
+      <button id="btn-open-drawer" type="button" class="icon-btn" aria-label="Mở danh sách hội thoại">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="4" y1="7" x2="20" y2="7" />
+          <line x1="4" y1="12" x2="16" y2="12" />
+          <line x1="4" y1="17" x2="20" y2="17" />
+        </svg>
+      </button>
+
+      <button id="btn-header-settings" type="button" class="header-center-btn" aria-label="Mở cài đặt cuộc trò chuyện">
+        <div id="header-avatar" class="avatar avatar-sm" aria-hidden="true">✦</div>
+        <div class="header-info">
+          <span id="header-title" class="header-title">Trợ lý AI</span>
+          <span id="header-meta" class="header-meta">gemini-2.5-flash</span>
+        </div>
+      </button>
+
+      <div class="header-actions">
+        <button id="btn-header-new-chat" type="button" class="icon-btn" aria-label="Tạo đoạn chat mới">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+          </svg>
+        </button>
+        <button id="btn-header-open-settings" type="button" class="icon-btn" aria-label="Cài đặt AI">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Chat Messages Viewport -->
+    <main class="chat-viewport">
+      <div id="messages-container" class="messages-container scroll-area" role="log" aria-live="polite" aria-label="Lịch sử tin nhắn"></div>
+
+      <button id="btn-scroll-bottom" type="button" class="scroll-bottom-btn" aria-label="Cuộn xuống tin nhắn mới nhất">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 5v14" />
+          <path d="m19 12-7 7-7-7" />
+        </svg>
+        Xuống cuối
+      </button>
+    </main>
+
+    <!-- Sticky Bottom Composer -->
+    <footer class="composer-wrap">
+      <div class="composer-box">
+        <textarea
+          id="composer-input"
+          class="composer-input"
+          rows="1"
+          placeholder="Nhập tin nhắn..."
+          aria-label="Nội dung tin nhắn"
+        ></textarea>
+        <button
+          id="btn-send-message"
+          type="button"
+          class="composer-action-btn composer-send-btn"
+          aria-label="Gửi tin nhắn"
+          disabled
+        >
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 19V5" />
+            <path d="m5 12 7-7 7 7" />
+          </svg>
+        </button>
+        <button
+          id="btn-stop-generating"
+          type="button"
+          class="composer-action-btn composer-stop-btn hidden"
+          aria-label="Dừng tạo phản hồi"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="4" y="4" width="16" height="16" rx="3" />
+          </svg>
+        </button>
+      </div>
+      <div id="composer-hint" class="composer-hint">Enter để gửi · Shift+Enter xuống dòng</div>
+    </footer>
+  </div>
+
+  <!-- ======================================================================
+       3. SIDEBAR DRAWER TRƯỢT TỪ BÊN TRÁI (Hội thoại & Nhân vật)
+       ====================================================================== -->
+  <div id="drawer-backdrop" class="backdrop"></div>
+  <aside id="sidebar-drawer" class="drawer" aria-label="Danh sách hội thoại và nhân vật" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-brand">
+        <span class="drawer-brand-dot" aria-hidden="true"></span>
+        <span>Gemini Chat</span>
+      </div>
+      <button id="btn-close-drawer" type="button" class="icon-btn" aria-label="Đóng menu">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-top-actions">
+      <button id="btn-drawer-new-chat" type="button" class="btn btn-primary btn-block">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round">
+          <line x1="12" y1="5" x2="12" y2="19" />
+          <line x1="5" y1="12" x2="19" y2="12" />
+        </svg>
+        Đoạn chat mới
+      </button>
+
+      <div class="segmented" role="tablist" aria-label="Chuyển mục">
+        <button id="tab-chats" type="button" class="segmented-btn is-active" role="tab" aria-selected="true">Hội thoại</button>
+        <button id="tab-characters" type="button" class="segmented-btn" role="tab" aria-selected="false">Nhân vật</button>
+      </div>
+
+      <div id="drawer-search-wrap" class="search-wrap">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="11" cy="11" r="8" />
+          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+        </svg>
+        <input id="drawer-search-input" type="search" class="search-input" placeholder="Tìm cuộc trò chuyện..." />
+      </div>
+    </div>
+
+    <div id="drawer-body" class="drawer-body scroll-area">
+      <div id="drawer-chats-panel"></div>
+      <div id="drawer-characters-panel" class="hidden"></div>
+    </div>
+
+    <div class="drawer-footer">
+      <button id="btn-open-data-sheet" type="button" class="drawer-footer-btn">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+        Xuất / Nhập dữ liệu
+      </button>
+      <button id="btn-drawer-settings" type="button" class="drawer-footer-btn">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+        </svg>
+        Cài đặt AI &amp; Model
+      </button>
+      <button id="btn-drawer-logout" type="button" class="drawer-footer-btn is-danger">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+          <polyline points="16 17 21 12 16 7" />
+          <line x1="21" y1="12" x2="9" y2="12" />
+        </svg>
+        <span>Đổi Key / Đăng xuất</span>
+        <span id="drawer-key-preview" class="drawer-key-tag"></span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ======================================================================
+       4. BOTTOM SHEET: CHỌN NHÂN VẬT KHI BẤM "NEW CHAT"
+       ====================================================================== -->
+  <div id="sheet-picker" class="sheet-overlay" role="dialog" aria-modal="true" aria-labelledby="sheet-picker-title">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-picker-title" class="sheet-title">Bắt đầu đoạn chat mới</h2>
+        <button type="button" class="icon-btn" data-close-sheet="sheet-picker" aria-label="Đóng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="sheet-body scroll-area">
+        <p class="field-hint">Chọn nhân vật AI để bắt đầu trò chuyện. Mỗi nhân vật có System Prompt riêng biệt.</p>
+        <div id="picker-character-list"></div>
+      </div>
+      <div class="sheet-footer">
+        <button id="btn-picker-create-char" type="button" class="btn btn-secondary">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          Tạo nhân vật mới
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       5. BOTTOM SHEET: TẠO / CHỈNH SỬA NHÂN VẬT
+       ====================================================================== -->
+  <div id="sheet-character" class="sheet-overlay" role="dialog" aria-modal="true" aria-labelledby="sheet-character-title">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-character-title" class="sheet-title">Tạo nhân vật mới</h2>
+        <button type="button" class="icon-btn" data-close-sheet="sheet-character" aria-label="Đóng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="sheet-body scroll-area">
+        <input id="char-edit-id" type="hidden" />
+
+        <div class="avatar-editor-row">
+          <div id="char-avatar-preview" class="avatar avatar-lg">✦</div>
+          <div style="display:flex; flex-direction:column; gap:8px; flex:1;">
+            <span class="field-label">Ảnh đại diện (Avatar)</span>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <label for="char-avatar-upload" class="btn btn-secondary btn-sm" style="cursor:pointer;">Tải ảnh lên</label>
+              <input id="char-avatar-upload" type="file" accept="image/*" class="sr-only" />
+              <button id="btn-char-avatar-clear" type="button" class="btn btn-ghost btn-sm hidden">Dùng Emoji</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="char-emoji-section" class="field-group">
+          <span class="field-label">Hoặc chọn nhanh Emoji</span>
+          <div id="char-emoji-grid" class="emoji-grid"></div>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">Màu nền Avatar</span>
+          <div id="char-color-row" class="color-row"></div>
+        </div>
+
+        <div class="field-group">
+          <label for="char-name-input" class="field-label">Tên nhân vật</label>
+          <input id="char-name-input" type="text" class="input-box" placeholder="Ví dụ: Gia sư IELTS, Senior Dev..." maxlength="40" />
+        </div>
+
+        <div class="field-group">
+          <label for="char-desc-input" class="field-label">Mô tả ngắn (tùy chọn)</label>
+          <input id="char-desc-input" type="text" class="input-box" placeholder="Sửa lỗi ngữ pháp, gợi ý từ vựng tự nhiên..." maxlength="100" />
+        </div>
+
+        <div class="field-group">
+          <label for="char-prompt-input" class="field-label">System Prompt riêng</label>
+          <textarea id="char-prompt-input" class="input-box textarea-box" rows="5" placeholder="Mô tả vai trò, giọng điệu, cách trả lời của nhân vật này..."></textarea>
+        </div>
+      </div>
+      <div class="sheet-footer">
+        <button id="btn-char-delete" type="button" class="btn btn-danger hidden">Xóa</button>
+        <button id="btn-char-save" type="button" class="btn btn-primary">Lưu nhân vật</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       6. BOTTOM SHEET: CÀI ĐẶT AI & TÀI KHOẢN
+       ====================================================================== -->
+  <div id="sheet-settings" class="sheet-overlay" role="dialog" aria-modal="true" aria-labelledby="sheet-settings-title">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-settings-title" class="sheet-title">Cài đặt AI</h2>
+        <button type="button" class="icon-btn" data-close-sheet="sheet-settings" aria-label="Đóng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="sheet-body scroll-area">
+        <!-- System Prompt riêng của cuộc trò chuyện hiện tại -->
+        <div class="settings-section">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span class="settings-section-title">Cuộc trò chuyện này</span>
+            <button id="btn-reset-chat-prompt" type="button" class="btn btn-ghost btn-sm" style="min-height:28px; padding:0 8px;">Khôi phục gốc</button>
+          </div>
+          <div class="field-group">
+            <label for="setting-chat-system-prompt" class="field-label">System Prompt riêng</label>
+            <textarea id="setting-chat-system-prompt" class="input-box textarea-box" rows="4" placeholder="Nhập hướng dẫn vai trò cho riêng cuộc trò chuyện này..."></textarea>
+            <span id="setting-chat-prompt-hint" class="field-hint">Đang dùng System Prompt từ nhân vật hiện tại.</span>
+          </div>
+        </div>
+
+        <!-- Model & Tham số sinh văn bản -->
+        <div class="settings-section">
+          <span class="settings-section-title">Mô hình &amp; Tham số mặc định</span>
+
+          <div class="field-group">
+            <label for="setting-model-select" class="field-label">
+              <span>Model Gemini</span>
+              <span id="setting-model-count" class="field-hint"></span>
+            </label>
+            <div class="model-row">
+              <select id="setting-model-select" class="input-box select-box"></select>
+              <button id="btn-refresh-models" type="button" class="icon-btn" style="background:var(--bg-surface-2); border:1px solid var(--border-default);" aria-label="Tải lại danh sách model">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <polyline points="21 3 21 9 15 9" />
+                </svg>
+              </button>
+            </div>
+            <input id="setting-custom-model" type="text" class="input-box hidden" placeholder="Nhập mã model (vd: gemini-2.5-flash)" />
+          </div>
+
+          <div class="field-group">
+            <label for="setting-temperature" class="field-label">
+              <span>Temperature (Độ sáng tạo)</span>
+              <span id="setting-temperature-val" class="field-label-value">0.70</span>
+            </label>
+            <input id="setting-temperature" type="range" class="range-input" min="0" max="2" step="0.05" value="0.7" />
+            <div class="range-ticks">
+              <span>Chính xác (0)</span>
+              <span>Cân bằng (1)</span>
+              <span>Sáng tạo (2)</span>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="setting-max-tokens" class="field-label">
+              <span>Max Output Tokens</span>
+              <span id="setting-max-tokens-val" class="field-label-value">4096</span>
+            </label>
+            <input id="setting-max-tokens" type="range" class="range-input" min="256" max="8192" step="256" value="4096" />
+            <input id="setting-max-tokens-num" type="number" class="input-box" min="64" max="65536" step="64" value="4096" style="min-height:42px;" />
+          </div>
+
+          <div class="field-group">
+            <label for="setting-default-prompt" class="field-label">System Prompt mặc định</label>
+            <textarea id="setting-default-prompt" class="input-box textarea-box" rows="3" placeholder="Áp dụng cho các cuộc trò chuyện mới mặc định..."></textarea>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <span class="toggle-title">Phím Enter để gửi</span>
+              <span class="toggle-desc">Tắt nếu bạn thích Enter xuống dòng trên điện thoại</span>
+            </div>
+            <button id="toggle-enter-send" type="button" class="switch is-on" role="switch" aria-checked="true" aria-label="Bật tắt phím Enter để gửi"></button>
+          </div>
+        </div>
+
+        <!-- Quản lý API Key -->
+        <div class="settings-section">
+          <span class="settings-section-title">API Key &amp; Kết nối</span>
+          <div class="key-status-box">
+            <span id="settings-key-mask" class="key-mask">AIza••••••</span>
+            <span class="key-badge">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              Đã xác thực
+            </span>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button id="btn-change-key" type="button" class="btn btn-secondary btn-sm" style="flex:1; min-height:42px;">Đổi API Key</button>
+            <button id="btn-settings-logout" type="button" class="btn btn-danger btn-sm" style="flex:1; min-height:42px;">Đăng xuất</button>
+          </div>
+        </div>
+      </div>
+      <div class="sheet-footer">
+        <button type="button" class="btn btn-secondary" data-close-sheet="sheet-settings">Hủy</button>
+        <button id="btn-save-settings" type="button" class="btn btn-primary">Lưu cài đặt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       7. BOTTOM SHEET: XUẤT / NHẬP DỮ LIỆU (JSON & MARKDOWN)
+       ====================================================================== -->
+  <div id="sheet-data" class="sheet-overlay" role="dialog" aria-modal="true" aria-labelledby="sheet-data-title">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-data-title" class="sheet-title">Xuất / Nhập dữ liệu</h2>
+        <button type="button" class="icon-btn" data-close-sheet="sheet-data" aria-label="Đóng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="sheet-body scroll-area">
+        <div id="data-stats" class="field-hint">Đang lưu hoàn toàn trên thiết bị của bạn (IndexedDB + localStorage).</div>
+
+        <button id="btn-export-chat-md" type="button" class="action-tile">
+          <div class="action-tile-icon">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="16" y1="13" x2="8" y2="13" />
+              <line x1="16" y1="17" x2="8" y2="17" />
+            </svg>
+          </div>
+          <div class="action-tile-info">
+            <div class="action-tile-title">Xuất đoạn chat hiện tại (.md)</div>
+            <div class="action-tile-desc">Định dạng Markdown đẹp, giữ nguyên code block</div>
+          </div>
+        </button>
+
+        <button id="btn-export-all-json" type="button" class="action-tile">
+          <div class="action-tile-icon">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+          </div>
+          <div class="action-tile-info">
+            <div class="action-tile-title">Sao lưu toàn bộ (.json)</div>
+            <div class="action-tile-desc">Bao gồm mọi hội thoại, nhánh &amp; nhân vật (không gồm API Key)</div>
+          </div>
+        </button>
+
+        <label for="input-import-json" class="action-tile" style="cursor:pointer;">
+          <div class="action-tile-icon">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+          </div>
+          <div class="action-tile-info">
+            <div class="action-tile-title">Nhập bản sao lưu (.json)</div>
+            <div class="action-tile-desc">Gộp thêm dữ liệu từ file sao lưu đã xuất</div>
+          </div>
+          <input id="input-import-json" type="file" accept=".json,application/json" class="sr-only" />
+        </label>
+
+        <button id="btn-clear-all-chats" type="button" class="action-tile" style="border-color:rgba(248,113,113,0.22);">
+          <div class="action-tile-icon" style="color:var(--danger); background:var(--danger-soft);">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+              <path d="M10 11v6" />
+              <path d="M14 11v6" />
+            </svg>
+          </div>
+          <div class="action-tile-info">
+            <div class="action-tile-title" style="color:#fca5a5;">Xóa toàn bộ lịch sử chat</div>
+            <div class="action-tile-desc">Giữ nguyên danh sách nhân vật và API Key</div>
+          </div>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       8. BOTTOM SHEET: CHỈNH SỬA TIN NHẮN (TẠO NHÁNH MỚI)
+       ====================================================================== -->
+  <div id="sheet-edit-msg" class="sheet-overlay" role="dialog" aria-modal="true" aria-labelledby="sheet-edit-title">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-edit-title" class="sheet-title">Chỉnh sửa &amp; gửi lại</h2>
+        <button type="button" class="icon-btn" data-close-sheet="sheet-edit-msg" aria-label="Đóng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="sheet-body scroll-area">
+        <p class="field-hint">Một nhánh hội thoại mới sẽ được tạo ra. Bạn vẫn có thể quay lại nhánh cũ bằng nút chuyển nhánh.</p>
+        <textarea id="edit-msg-textarea" class="input-box textarea-box" rows="6" placeholder="Nhập nội dung mới..."></textarea>
+      </div>
+      <div class="sheet-footer">
+        <button type="button" class="btn btn-secondary" data-close-sheet="sheet-edit-msg">Hủy</button>
+        <button id="btn-confirm-edit-msg" type="button" class="btn btn-primary">Gửi nhánh mới</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       9. BOTTOM SHEET: ĐỔI API KEY (Xác thực lại trước khi thay thế)
+       ====================================================================== -->
+  <div id="sheet-change-key" class="sheet-overlay" role="dialog" aria-modal="true" aria-labelledby="sheet-change-key-title">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-change-key-title" class="sheet-title">Đổi API Key</h2>
+        <button type="button" class="icon-btn" data-close-sheet="sheet-change-key" aria-label="Đóng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="sheet-body scroll-area">
+        <p class="field-hint">Key mới sẽ được kiểm tra thực tế với Google Gemini API trước khi thay thế Key cũ.</p>
+        <div class="input-password-wrap">
+          <input id="change-key-input" type="password" class="input-box" placeholder="Nhập API Key mới..." autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <button id="change-key-toggle" type="button" class="input-eye-btn" aria-label="Hiện hoặc ẩn API Key">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </button>
+        </div>
+        <div id="change-key-alert" class="alert-box alert-error hidden" role="alert">
+          <span id="change-key-alert-text"></span>
+        </div>
+      </div>
+      <div class="sheet-footer">
+        <button type="button" class="btn btn-secondary" data-close-sheet="sheet-change-key">Hủy</button>
+        <button id="btn-confirm-change-key" type="button" class="btn btn-primary">
+          <span id="change-key-spinner" class="spinner hidden" aria-hidden="true"></span>
+          <span id="change-key-label">Xác thực &amp; Lưu</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       10. DIALOG NHỎ GỌN (Xác nhận / Đổi tên hội thoại)
+       ====================================================================== -->
+  <div id="app-dialog" class="dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <div class="dialog-box">
+      <h3 id="dialog-title" class="dialog-title"></h3>
+      <p id="dialog-desc" class="dialog-desc"></p>
+      <input id="dialog-input" type="text" class="input-box hidden" />
+      <div class="dialog-actions">
+        <button id="dialog-cancel" type="button" class="btn btn-secondary btn-sm">Hủy</button>
+        <button id="dialog-confirm" type="button" class="btn btn-primary btn-sm">Xác nhận</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Container hiển thị Toast -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- ======================================================================
+       THƯ VIỆN CDN (Markdown, Sanitize chống XSS, Syntax Highlighting)
+       Lưu ý: Ứng dụng vẫn có bộ fallback an toàn trong js/markdown.js nếu CDN lỗi
+       ====================================================================== -->
+  <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.3/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/highlight.min.js"></script>
+
+  <!-- CÁC MODULE JAVASCRIPT TÁCH RÕ RÀNG -->
+  <script defer src="js/config.js"></script>
+  <script defer src="js/ui.js"></script>
+  <script defer src="js/storage.js"></script>
+  <script defer src="js/gemini-api.js"></script>
+  <script defer src="js/markdown.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>
