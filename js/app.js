@@ -37,6 +37,8 @@
     abortController: null,
     streamingChatId: null,
     streamingNodeId: null,
+    streamingStartedAt: 0,
+    thinkingTimerId: null,
     rafId: null,
 
     // Auto-scroll state
@@ -253,10 +255,31 @@
     if (!state.models.length) {
       state.models = [...Config.FALLBACK_MODELS];
     }
-    const exists = state.models.some((m) => m.id === state.settings.model);
-    if (!exists && state.models.length > 0) {
-      state.settings.model = state.models[0].id;
+
+    const preferredModel = API.pickPreferredModel(state.models);
+    const currentId = String(state.settings.model || "").replace(/^models\//, "").trim();
+    const exists =
+      currentId &&
+      !API.isDeprecatedModelId(currentId) &&
+      state.models.some((m) => m.id === currentId);
+
+    if (!exists) {
+      state.settings.model = preferredModel;
       Storage.saveSettings(state.settings);
+    }
+
+    // Đồng bộ model cho cuộc trò chuyện đang mở nếu model cũ đã bị khai tử / không còn khả dụng
+    const activeConv = getActiveChat();
+    if (activeConv && activeConv.model) {
+      const convModelId = String(activeConv.model).replace(/^models\//, "").trim();
+      const convValid =
+        convModelId &&
+        !API.isDeprecatedModelId(convModelId) &&
+        state.models.some((m) => m.id === convModelId);
+      if (!convValid) {
+        activeConv.model = state.settings.model;
+        Storage.saveConversation(activeConv).catch(() => {});
+      }
     }
   }
 
@@ -333,6 +356,7 @@
       $("#drawer-key-preview").textContent = UI.maskKey(newKey);
       $("#settings-key-mask").textContent = UI.maskKey(newKey);
       populateModelSelect();
+      renderHeader();
       UI.closeSheet("sheet-change-key");
       input.value = "";
       UI.toast("Đã cập nhật và xác thực API Key mới!", "success");
@@ -441,13 +465,41 @@
     return "";
   }
 
+  /** Số giây đã trôi qua từ khi bắt đầu tạo phản hồi AI hiện tại */
+  function getStreamingElapsedSeconds() {
+    if (!state.streamingStartedAt) return 0;
+    return Math.max(0, Math.floor((Date.now() - state.streamingStartedAt) / 1000));
+  }
+
+  function formatThinkingLabel(seconds) {
+    return `Thinking.... trong ${seconds} giây`;
+  }
+
+  function updateThinkingLabels() {
+    if (!state.isStreaming || !state.streamingNodeId) return;
+    const text = formatThinkingLabel(getStreamingElapsedSeconds());
+    const msgEl = $(`.msg[data-msg-id="${CSS.escape(state.streamingNodeId)}"]`);
+    if (!msgEl) return;
+    $$(".js-thinking-label", msgEl).forEach((el) => {
+      el.textContent = text;
+    });
+  }
+
   /** Xây dựng nội dung bên trong block tin nhắn AI (hỗ trợ cập nhật mượt lúc stream) */
   function buildModelBodyHtml(node, isCurrentlyStreaming) {
     let html = "";
+    const thinkingLabel = isCurrentlyStreaming
+      ? formatThinkingLabel(getStreamingElapsedSeconds())
+      : "";
 
     // Khối quá trình suy nghĩ (nếu model trả về part.thought)
     if (node.thought && node.thought.trim()) {
-      const label = isCurrentlyStreaming && !node.text ? "Đang suy nghĩ..." : "Quá trình suy nghĩ";
+      const label =
+        isCurrentlyStreaming && !node.text
+          ? `<span class="js-thinking-label">${thinkingLabel}</span>`
+          : typeof node.thinkingSeconds === "number"
+            ? `Quá trình suy nghĩ (${node.thinkingSeconds} giây)`
+            : "Quá trình suy nghĩ";
       html += `
         <div class="thought-block" data-thought-id="${UI.escapeHtml(node.id)}">
           <button type="button" class="thought-toggle" aria-expanded="false">
@@ -489,13 +541,16 @@
           <span class="typing-dot"></span>
           <span class="typing-dot"></span>
           <span class="typing-dot"></span>
+          <span class="typing-label js-thinking-label">${thinkingLabel}</span>
         </div>
       `;
       return html;
     }
 
     html += `<div class="markdown-body">${MD.render(node.text || "")}${isCurrentlyStreaming ? '<span class="streaming-cursor" aria-hidden="true"></span>' : ""}</div>`;
-    if (!isCurrentlyStreaming) {
+    if (isCurrentlyStreaming) {
+      html += `<div class="typing-label typing-label-stream js-thinking-label">${thinkingLabel}</div>`;
+    } else {
       html += buildFinishBadgeHtml(node);
     }
     return html;
@@ -1189,6 +1244,9 @@
     state.isStreaming = true;
     state.streamingChatId = conv.id;
     state.streamingNodeId = aiNode.id;
+    state.streamingStartedAt = Date.now();
+    if (state.thinkingTimerId) clearInterval(state.thinkingTimerId);
+    state.thinkingTimerId = setInterval(updateThinkingLabels, 1000);
     state.abortController = new AbortController();
     state.autoScroll = true;
 
@@ -1247,6 +1305,11 @@
         aiNode.errorCode = err.code || "UNKNOWN";
       }
     } finally {
+      aiNode.thinkingSeconds = getStreamingElapsedSeconds();
+      if (state.thinkingTimerId) {
+        clearInterval(state.thinkingTimerId);
+        state.thinkingTimerId = null;
+      }
       if (state.rafId) {
         cancelAnimationFrame(state.rafId);
         state.rafId = null;
@@ -1255,6 +1318,7 @@
       state.abortController = null;
       state.streamingChatId = null;
       state.streamingNodeId = null;
+      state.streamingStartedAt = 0;
 
       await persistConversation(conv);
       updateComposerButtons();
@@ -1422,10 +1486,11 @@
 
   async function handleSaveSettings() {
     const selectVal = $("#setting-model-select").value;
-    const chosenModel =
+    const rawChosen =
       selectVal === "__custom__"
         ? $("#setting-custom-model").value.trim() || Config.DEFAULT_SETTINGS.model
         : selectVal;
+    const chosenModel = rawChosen.replace(/^models\//, "").trim() || Config.DEFAULT_SETTINGS.model;
 
     const temp = Math.min(2, Math.max(0, parseFloat($("#setting-temperature").value) || 0.7));
     const maxTok = Math.min(
@@ -1522,6 +1587,32 @@
         chatCount++;
       }
       state.conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+      // Áp dụng cài đặt an toàn từ file sao lưu nếu có (bỏ qua model đã khai tử)
+      if (imported.settings) {
+        const s = imported.settings;
+        if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
+          state.settings.temperature = Math.min(2, Math.max(0, s.temperature));
+        }
+        if (typeof s.maxOutputTokens === "number" && Number.isFinite(s.maxOutputTokens)) {
+          state.settings.maxOutputTokens = Math.min(65536, Math.max(64, Math.round(s.maxOutputTokens)));
+        }
+        if (typeof s.defaultSystemPrompt === "string") {
+          state.settings.defaultSystemPrompt = s.defaultSystemPrompt;
+        }
+        if (typeof s.enterToSend === "boolean") {
+          state.settings.enterToSend = s.enterToSend;
+        }
+        if (typeof s.model === "string") {
+          const importedModel = s.model.replace(/^models\//, "").trim();
+          if (importedModel && !API.isDeprecatedModelId(importedModel)) {
+            state.settings.model = importedModel;
+          }
+        }
+        Storage.saveSettings(state.settings);
+        ensureValidSelectedModel();
+        updateComposerHint();
+      }
 
       renderAll();
       UI.closeSheet("sheet-data");
@@ -1860,10 +1951,18 @@
     setupSwipeGestures();
     bindEvents();
 
-    // Tải cài đặt, model cache, nhân vật và hội thoại từ bộ nhớ cục bộ
+    const versionTag = $("#app-version-tag");
+    if (versionTag && Config.APP_VERSION) {
+      versionTag.textContent = `v${Config.APP_VERSION}`;
+    }
+
+    // Tải cài đặt, model cache (lọc bỏ model cũ/khai tử/tạo ảnh), nhân vật và hội thoại từ bộ nhớ cục bộ
     state.settings = Storage.getSettings();
-    const cachedModels = Storage.getCachedModels();
+    const cachedModels = API.normalizeModelsList(Storage.getCachedModels());
     state.models = cachedModels.length ? cachedModels : [...Config.FALLBACK_MODELS];
+    if (cachedModels.length) {
+      Storage.saveCachedModels(cachedModels);
+    }
     state.characters = await Storage.loadCharacters();
     state.conversations = await Storage.loadConversations();
 
@@ -1883,6 +1982,7 @@
         state.models = models;
         Storage.saveCachedModels(models);
         ensureValidSelectedModel();
+        renderHeader();
       })
       .catch((err) => {
         if (err.code === "INVALID_KEY") {

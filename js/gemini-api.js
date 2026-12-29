@@ -65,7 +65,7 @@ window.GeminiAPI = (function () {
     }
 
     // Không tìm thấy model
-    if (status === 404 || lower.includes("model") && lower.includes("not found")) {
+    if (status === 404 || (lower.includes("model") && lower.includes("not found"))) {
       return createApiError(
         "Model đang chọn không tồn tại hoặc không còn hỗ trợ. Hãy mở Cài đặt và chọn model khác.",
         "MODEL_NOT_FOUND",
@@ -99,46 +99,163 @@ window.GeminiAPI = (function () {
   }
 
   /**
-   * Lọc & sắp xếp danh sách model để ưu tiên các model Gemini mới/nhanh lên đầu dropdown
+   * Kiểm tra model ID đã bị khai tử / ngừng hỗ trợ / tự động chuyển hướng cũ.
+   */
+  function isDeprecatedModelId(modelId) {
+    const id = String(modelId || "").replace(/^models\//, "").toLowerCase().trim();
+    if (!id) return true;
+
+    // Các dòng cũ đã ngừng hoạt động hoặc deprecated
+    if (
+      id === "gemini-pro" ||
+      id === "gemini-pro-vision" ||
+      id === "gemini-4-argon" ||
+      id.startsWith("gemini-4-argon-") ||
+      id.startsWith("gemini-2.5-") ||
+      id.startsWith("gemini-2.0-") ||
+      id.startsWith("gemini-1.5-") ||
+      id.startsWith("gemini-1.0-") ||
+      id.startsWith("gemini-3-pro-preview") ||
+      id === "gemini-3.5-flash" ||
+      id.startsWith("gemini-3.5-flash-0") ||
+      id === "gemini-3.7-flash" ||
+      id.startsWith("gemini-3.7-flash-") ||
+      id.startsWith("text-bison") ||
+      id.startsWith("chat-bison") ||
+      id.startsWith("learnlm-")
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Kiểm tra các model chuyên dụng không dùng để chat văn bản thuần
+   * (tạo ảnh, video, nhạc, âm thanh/TTS, Live API, embedding, zero-output decision...)
+   */
+  function isNonTextModel(m) {
+    const id = String(m?.id || m?.name || "").replace(/^models\//, "").toLowerCase();
+    const desc = String(m?.description || "").toLowerCase();
+    const display = String(m?.displayName || "").toLowerCase();
+
+    if (m && typeof m.outputTokenLimit === "number" && m.outputTokenLimit === 0) {
+      return true;
+    }
+
+    const blockedTokens = [
+      "embedding",
+      "embed-",
+      "aqa",
+      "tts",
+      "imagen",
+      "nano-banana",
+      "image-generation",
+      "-image",
+      "image-preview",
+      "veo",
+      "lyria",
+      "native-audio",
+      "live-translate",
+      "-live",
+      "omni-",
+      "decision",
+      "robotics",
+      "computer-use",
+      "cyber",
+      "codemender",
+      "moderation",
+    ];
+    if (blockedTokens.some((tok) => id.includes(tok))) {
+      return true;
+    }
+
+    // Lọc thêm qua tên hiển thị / mô tả nếu API gắn cờ tạo ảnh hoặc khai tử
+    if (
+      desc.includes("deprecated") ||
+      desc.includes("shut down") ||
+      desc.includes("shutdown") ||
+      desc.includes("retired") ||
+      desc.includes("text-to-speech") ||
+      desc.includes("image generation") ||
+      desc.includes("video generation") ||
+      desc.includes("music generation") ||
+      desc.includes("zero output tokens") ||
+      display.includes("imagen") ||
+      display.includes("nano banana") ||
+      display.includes("tts")
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Lọc & sắp xếp danh sách model:
+   * - Chỉ giữ model hỗ trợ tạo văn bản (generateContent) và còn hoạt động
+   * - Loại bỏ model đã khai tử, tạo ảnh, audio/video/TTS, embedding, decision...
+   * - Ưu tiên Helium và Hydrogen lên đầu
    */
   function normalizeModelsList(rawModels) {
     if (!Array.isArray(rawModels)) return [];
 
-    const filtered = rawModels
-      .filter((m) => {
-        const methods = m.supportedGenerationMethods || [];
-        return methods.includes("generateContent") && typeof m.name === "string";
-      })
-      .map((m) => ({
-        id: m.name.replace(/^models\//, ""),
-        displayName: m.displayName || m.name.replace(/^models\//, ""),
+    const seen = new Set();
+    const filtered = [];
+
+    for (const m of rawModels) {
+      if (!m) continue;
+      // Nếu là raw response từ API thì bắt buộc có generateContent
+      if (Array.isArray(m.supportedGenerationMethods) && !m.supportedGenerationMethods.includes("generateContent")) {
+        continue;
+      }
+
+      const rawId = m.id || m.name;
+      if (typeof rawId !== "string") continue;
+      const id = rawId.replace(/^models\//, "").trim();
+      if (!id || seen.has(id)) continue;
+
+      const normalized = {
+        id,
+        displayName: m.displayName || id,
         description: m.description || "",
         inputTokenLimit: m.inputTokenLimit || 0,
-        outputTokenLimit: m.outputTokenLimit || 8192,
-      }))
-      // Loại bỏ các biến thể chuyên dụng ít dùng khi chat text thuần (embedding, tts, imagen...)
-      .filter((m) => {
-        const id = m.id.toLowerCase();
-        return !id.includes("embedding") && !id.includes("aqa") && !id.includes("tts") && !id.includes("imagen");
-      });
+        outputTokenLimit: typeof m.outputTokenLimit === "number" ? m.outputTokenLimit : 8192,
+      };
 
-    // Hàm chấm điểm ưu tiên sắp xếp
+      if (isDeprecatedModelId(normalized.id) || isNonTextModel(normalized)) {
+        continue;
+      }
+
+      seen.add(id);
+      filtered.push(normalized);
+    }
+
+    // Hàm chấm điểm ưu tiên sắp xếp (Helium > Hydrogen > các model mới còn lại)
     const scoreModel = (id) => {
       const s = id.toLowerCase();
       let score = 0;
-      if (s.includes("gemini-2.5-flash")) score += 100;
-      else if (s.includes("gemini-2.5-pro")) score += 90;
-      else if (s.includes("gemini-3")) score += 95;
-      else if (s.includes("gemini-2.0-flash")) score += 80;
-      else if (s.includes("gemini-2.0")) score += 70;
-      else if (s.includes("gemini-1.5-pro")) score += 60;
-      else if (s.includes("gemini-1.5-flash")) score += 55;
-      else if (s.includes("gemini")) score += 40;
+      if (s === "gemini-helium") score += 220;
+      else if (s.includes("helium")) score += 205;
+      else if (s === "gemini-4-hydrogen") score += 200;
+      else if (s.includes("hydrogen")) score += 185;
+      else if (s === "gemini-4-neon") score += 170;
+      else if (s.includes("neon")) score += 160;
+      else if (s === "gemini-4-carbon") score += 155;
+      else if (s.includes("carbon")) score += 145;
+      else if (s.startsWith("gemini-4")) score += 140;
+      else if (s === "gemini-3.8-flash") score += 130;
+      else if (s.startsWith("gemini-3.6-flash")) score += 120;
+      else if (s === "gemini-3.5-flash-lite") score += 115;
+      else if (s.startsWith("gemini-3")) score += 100;
+      else if (s.startsWith("gemini-")) score += 60;
+      else score += 20;
 
-      // Ưu tiên bản ổn định hơn preview/exp/lite khi trùng nhóm
+      // Ưu tiên bản ổn định hơn preview/exp/dated snapshot khi trùng nhóm
       if (s.includes("exp") || s.includes("preview")) score -= 8;
-      if (s.includes("lite")) score -= 5;
+      if (s.includes("latest")) score -= 4;
       if (s.includes("thinking")) score -= 2;
+      if (/-\d{3,4}$/.test(s) || /-\d{2}-\d{2}/.test(s)) score -= 6;
       return score;
     };
 
@@ -146,10 +263,31 @@ window.GeminiAPI = (function () {
   }
 
   /**
+   * Chọn model mặc định tốt nhất từ danh sách model khả dụng:
+   * Ưu tiên gemini-helium -> gemini-4-hydrogen -> model đầu tiên trong danh sách.
+   */
+  function pickPreferredModel(models) {
+    if (!Array.isArray(models) || !models.length) {
+      return window.AppConfig.DEFAULT_SETTINGS.model;
+    }
+    const helium =
+      models.find((m) => m.id === "gemini-helium") ||
+      models.find((m) => m.id.toLowerCase().includes("helium"));
+    if (helium) return helium.id;
+
+    const hydrogen =
+      models.find((m) => m.id === "gemini-4-hydrogen") ||
+      models.find((m) => m.id.toLowerCase().includes("hydrogen"));
+    if (hydrogen) return hydrogen.id;
+
+    return models[0].id;
+  }
+
+  /**
    * 1) XÁC THỰC API KEY & LẤY DANH SÁCH MODEL
    * Gửi request nhẹ GET /v1beta/models?key=... (không tốn token sinh văn bản).
-   * - Nếu hợp lệ: trả về mảng các model hỗ trợ generateContent.
-   * - Nếu sai key / mạng lỗi / timeout: ném Error có thông báo tiếng Việt cụ thể.
+   * - Hỗ trợ phân trang `nextPageToken` để không bỏ sót model.
+   * - Chỉ trả về các model hỗ trợ generateContent còn hoạt động, ưu tiên Helium & Hydrogen.
    */
   async function verifyKeyAndFetchModels(apiKey) {
     const cleanKey = String(apiKey || "").trim();
@@ -166,32 +304,43 @@ window.GeminiAPI = (function () {
     const timeoutId = setTimeout(() => controller.abort(), AUTH_TIMEOUT_MS);
 
     try {
-      const url = `${GEMINI_API_BASE}/models?pageSize=100&key=${encodeURIComponent(cleanKey)}`;
-      const response = await fetch(url, {
-        method: "GET",
-        signal: controller.signal,
-      });
+      const allRawModels = [];
+      let pageToken = "";
+      let pageCount = 0;
 
-      clearTimeout(timeoutId);
+      while (pageCount < 5) {
+        const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+        const url = `${GEMINI_API_BASE}/models?pageSize=100${tokenParam}&key=${encodeURIComponent(cleanKey)}`;
+        const response = await fetch(url, {
+          method: "GET",
+          signal: controller.signal,
+        });
 
-      if (!response.ok) {
-        throw await parseErrorResponse(response);
+        if (!response.ok) {
+          throw await parseErrorResponse(response);
+        }
+
+        const data = await response.json();
+        if (Array.isArray(data.models)) {
+          allRawModels.push(...data.models);
+        }
+
+        pageToken = data.nextPageToken || "";
+        pageCount += 1;
+        if (!pageToken) break;
       }
 
-      const data = await response.json();
-      const models = normalizeModelsList(data.models);
+      const models = normalizeModelsList(allRawModels);
 
       if (!models.length) {
         throw createApiError(
-          "API Key hợp lệ nhưng không tìm thấy model nào hỗ trợ tạo văn bản (generateContent).",
+          "API Key hợp lệ nhưng không tìm thấy model tạo văn bản nào còn hoạt động.",
           "NO_MODELS"
         );
       }
 
       return models;
     } catch (err) {
-      clearTimeout(timeoutId);
-
       // Đã là lỗi API chuẩn hóa rồi thì ném lại nguyên vẹn
       if (err.code) throw err;
 
@@ -206,6 +355,8 @@ window.GeminiAPI = (function () {
         "Không thể kết nối mạng tới máy chủ Google Gemini. Vui lòng kiểm tra Internet hoặc trình chặn quảng cáo.",
         "NETWORK_ERROR"
       );
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -242,7 +393,7 @@ window.GeminiAPI = (function () {
    *
    * @param {Object} params
    * @param {string} params.apiKey
-   * @param {string} params.model - VD: "gemini-2.5-flash"
+   * @param {string} params.model - VD: "gemini-helium"
    * @param {Array}  params.messages - Mảng { role: "user"|"model", text: string }
    * @param {string} params.systemPrompt - System instruction (tùy chọn)
    * @param {number} params.temperature - 0.0 -> 2.0
@@ -262,7 +413,9 @@ window.GeminiAPI = (function () {
     onChunk,
   }) {
     const cleanKey = String(apiKey || "").trim();
-    const cleanModel = String(model || "gemini-2.5-flash").replace(/^models\//, "").trim();
+    const cleanModel = String(model || window.AppConfig.DEFAULT_SETTINGS.model || "gemini-helium")
+      .replace(/^models\//, "")
+      .trim();
 
     if (!cleanKey) {
       throw createApiError("Chưa có API Key. Vui lòng đăng nhập lại.", "INVALID_KEY");
@@ -415,7 +568,11 @@ window.GeminiAPI = (function () {
         buffer.split(/\r?\n/).forEach(processLine);
       }
     } catch (err) {
-      if (err.code) throw err;
+      if (err.code) {
+        if (fullText && !err.partialText) err.partialText = fullText;
+        if (fullThought && !err.partialThought) err.partialThought = fullThought;
+        throw err;
+      }
       if (err.name === "AbortError") {
         // Trả về nội dung đã nhận được trước khi bấm "Dừng tạo"
         const abortedErr = createApiError("Đã dừng tạo câu trả lời.", "ABORTED");
@@ -450,5 +607,8 @@ window.GeminiAPI = (function () {
   return {
     verifyKeyAndFetchModels,
     streamGenerateContent,
+    normalizeModelsList,
+    isDeprecatedModelId,
+    pickPreferredModel,
   };
 })();

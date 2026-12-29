@@ -5,6 +5,9 @@
  * ============================================================================
  */
 window.AppConfig = {
+  // Phiên bản ứng dụng hiện tại
+  APP_VERSION: "0.1.0",
+
   // Endpoint gốc của Google Gemini REST API
   GEMINI_API_BASE: "https://generativelanguage.googleapis.com/v1beta",
 
@@ -22,7 +25,7 @@ window.AppConfig = {
 
   // Cài đặt AI mặc định
   DEFAULT_SETTINGS: {
-    model: "gemini-2.5-flash",
+    model: "gemini-helium",
     temperature: 0.7,
     maxOutputTokens: 4096,
     defaultSystemPrompt:
@@ -32,10 +35,12 @@ window.AppConfig = {
 
   // Danh sách model dự phòng (hiển thị nếu chưa tải được danh sách từ API)
   FALLBACK_MODELS: [
-    { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", outputTokenLimit: 65536 },
-    { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", outputTokenLimit: 65536 },
-    { id: "gemini-2.0-flash", displayName: "Gemini 2.0 Flash", outputTokenLimit: 8192 },
-    { id: "gemini-1.5-flash", displayName: "Gemini 1.5 Flash", outputTokenLimit: 8192 },
+    { id: "gemini-helium", displayName: "Gemini Helium", outputTokenLimit: 65536 },
+    { id: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", outputTokenLimit: 65536 },
+    { id: "gemini-4-neon", displayName: "Gemini 4 Neon", outputTokenLimit: 65536 },
+    { id: "gemini-4-carbon", displayName: "Gemini 4 Carbon", outputTokenLimit: 65536 },
+    { id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash", outputTokenLimit: 65536 },
+    { id: "gemini-3.5-flash-lite", displayName: "Gemini 3.5 Flash-Lite", outputTokenLimit: 65536 },
   ],
 
   // Danh sách nhân vật mẫu khởi tạo lần đầu (người dùng có thể sửa/xóa tự do)
