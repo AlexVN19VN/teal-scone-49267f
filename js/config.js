@@ -6,7 +6,7 @@
  */
 window.AppConfig = {
   // Phiên bản ứng dụng hiện tại
-  APP_VERSION: "0.1.1",
+  APP_VERSION: "0.1.2",
 
   // Endpoint gốc của Google Gemini REST API
   GEMINI_API_BASE: "https://generativelanguage.googleapis.com/v1beta",
@@ -26,9 +26,11 @@ window.AppConfig = {
   // Cài đặt AI mặc định
   DEFAULT_SETTINGS: {
     model: "gemini-helium",
-    thinkingLevel: "MEDIUM", // LOW | MEDIUM | HIGH (MEDIUM giúp giảm thời gian thinking rõ rệt trên Helium/Hydrogen)
-    temperature: 0.7,
-    maxOutputTokens: 8192,
+    thinkingLevel: "MEDIUM", // MINIMAL | LOW | MEDIUM | HIGH | XHIGH
+    temperature: 1.0,
+    topP: 0.95,
+    topK: 64,
+    maxOutputTokens: 65536,
     defaultSystemPrompt:
       "Bạn là một trợ lý AI thông minh, ngắn gọn, rõ ràng và hữu ích. Luôn trả lời bằng ngôn ngữ mà người dùng sử dụng (mặc định tiếng Việt). Trình bày Markdown mạch lạc khi phù hợp.",
     enterToSend: true,

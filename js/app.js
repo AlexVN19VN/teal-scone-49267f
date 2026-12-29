@@ -1280,6 +1280,8 @@
         messages: historyMessages,
         systemPrompt,
         temperature: state.settings.temperature,
+        topP: state.settings.topP,
+        topK: state.settings.topK,
         maxOutputTokens: state.settings.maxOutputTokens,
         thinkingLevel: state.settings.thinkingLevel,
         signal: state.abortController.signal,
@@ -1454,12 +1456,32 @@
 
     // Model & tham số
     populateModelSelect();
-    const temp = state.settings.temperature ?? 0.7;
+    const temp = state.settings.temperature ?? Config.DEFAULT_SETTINGS.temperature;
     $("#setting-temperature").value = temp;
     $("#setting-temperature-val").textContent = Number(temp).toFixed(2);
 
-    const maxTok = state.settings.maxOutputTokens ?? 4096;
-    $("#setting-max-tokens").value = Math.min(8192, maxTok);
+    const thinkingLvl = String(
+      state.settings.thinkingLevel || Config.DEFAULT_SETTINGS.thinkingLevel || "MEDIUM"
+    ).toUpperCase();
+    const thinkingSel = $("#setting-thinking-level");
+    if (thinkingSel) thinkingSel.value = thinkingLvl;
+
+    const topP = state.settings.topP ?? Config.DEFAULT_SETTINGS.topP;
+    const topPEl = $("#setting-top-p");
+    if (topPEl) {
+      topPEl.value = topP;
+      $("#setting-top-p-val").textContent = Number(topP).toFixed(2);
+    }
+
+    const topK = state.settings.topK ?? Config.DEFAULT_SETTINGS.topK;
+    const topKEl = $("#setting-top-k");
+    if (topKEl) {
+      topKEl.value = topK;
+      $("#setting-top-k-val").textContent = String(topK);
+    }
+
+    const maxTok = state.settings.maxOutputTokens ?? Config.DEFAULT_SETTINGS.maxOutputTokens;
+    $("#setting-max-tokens").value = Math.min(65536, maxTok);
     $("#setting-max-tokens-num").value = maxTok;
     $("#setting-max-tokens-val").textContent = String(maxTok);
 
@@ -1499,10 +1521,23 @@
         : selectVal;
     const chosenModel = rawChosen.replace(/^models\//, "").trim() || Config.DEFAULT_SETTINGS.model;
 
-    const temp = Math.min(2, Math.max(0, parseFloat($("#setting-temperature").value) || 0.7));
+    const temp = Math.min(2, Math.max(0, parseFloat($("#setting-temperature").value) || Config.DEFAULT_SETTINGS.temperature));
+    const thinkingLevel = String(
+      $("#setting-thinking-level")?.value || Config.DEFAULT_SETTINGS.thinkingLevel || "MEDIUM"
+    )
+      .toUpperCase()
+      .trim();
+    const rawTopP = parseFloat($("#setting-top-p")?.value);
+    const topP = Number.isFinite(rawTopP)
+      ? Math.min(1, Math.max(0.05, rawTopP))
+      : Config.DEFAULT_SETTINGS.topP;
+    const rawTopK = parseInt($("#setting-top-k")?.value, 10);
+    const topK = Number.isFinite(rawTopK)
+      ? Math.min(500, Math.max(1, rawTopK))
+      : Config.DEFAULT_SETTINGS.topK;
     const maxTok = Math.min(
       65536,
-      Math.max(64, parseInt($("#setting-max-tokens-num").value, 10) || 4096)
+      Math.max(64, parseInt($("#setting-max-tokens-num").value, 10) || Config.DEFAULT_SETTINGS.maxOutputTokens)
     );
     const defaultPrompt = $("#setting-default-prompt").value.trim();
     const enterToSend = $("#toggle-enter-send").classList.contains("is-on");
@@ -1510,8 +1545,10 @@
     state.settings = {
       ...state.settings,
       model: chosenModel,
-      thinkingLevel: state.settings.thinkingLevel || Config.DEFAULT_SETTINGS.thinkingLevel,
+      thinkingLevel,
       temperature: temp,
+      topP,
+      topK,
       maxOutputTokens: maxTok,
       defaultSystemPrompt: defaultPrompt,
       enterToSend,
@@ -1574,7 +1611,7 @@
     if (!file) return;
     try {
       const text = await file.text();
-      const imported = Storage.parseBackupPayload(text);
+      const imported = Storage.parseBackupPayload(text, file.name);
 
       // Gộp nhân vật (ghi đè nếu trùng ID)
       let charCount = 0;
@@ -1597,14 +1634,26 @@
       }
       state.conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
-      // Áp dụng cài đặt an toàn từ file sao lưu nếu có (bỏ qua model đã khai tử)
+      // Áp dụng cài đặt an toàn từ file sao lưu / Google AI Studio nếu có (bỏ qua model đã khai tử)
       if (imported.settings) {
         const s = imported.settings;
         if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
           state.settings.temperature = Math.min(2, Math.max(0, s.temperature));
         }
+        if (typeof s.topP === "number" && Number.isFinite(s.topP) && s.topP > 0 && s.topP <= 1) {
+          state.settings.topP = s.topP;
+        }
+        if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK >= 1) {
+          state.settings.topK = Math.min(500, Math.round(s.topK));
+        }
         if (typeof s.maxOutputTokens === "number" && Number.isFinite(s.maxOutputTokens)) {
           state.settings.maxOutputTokens = Math.min(65536, Math.max(64, Math.round(s.maxOutputTokens)));
+        }
+        if (typeof s.thinkingLevel === "string") {
+          const lvl = s.thinkingLevel.trim().toUpperCase();
+          if (["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"].includes(lvl)) {
+            state.settings.thinkingLevel = lvl;
+          }
         }
         if (typeof s.defaultSystemPrompt === "string") {
           state.settings.defaultSystemPrompt = s.defaultSystemPrompt;
@@ -1619,13 +1668,31 @@
           }
         }
         Storage.saveSettings(state.settings);
-        ensureValidSelectedModel();
         updateComposerHint();
       }
 
+      // Nếu nhập từ Google AI Studio thì mở thẳng đoạn chat vừa nhập
+      if (imported.format === "google-ai-studio" && imported.conversations.length > 0) {
+        const newConv = imported.conversations[0];
+        if (state.isStreaming) stopGenerating();
+        state.activeChatId = newConv.id;
+        Storage.saveActiveChatId(newConv.id);
+      }
+
+      ensureValidSelectedModel();
       renderAll();
-      UI.closeSheet("sheet-data");
-      UI.toast(`Đã nhập ${chatCount} hội thoại và ${charCount} nhân vật!`, "success", 3200);
+      if (imported.format === "google-ai-studio") {
+        scrollToBottom(false);
+        UI.closeSheet("sheet-data");
+        UI.toast(
+          `Đã nhập hội thoại Google AI Studio (${Object.keys(imported.conversations[0]?.nodes || {}).length} tin nhắn)!`,
+          "success",
+          3200
+        );
+      } else {
+        UI.closeSheet("sheet-data");
+        UI.toast(`Đã nhập ${chatCount} hội thoại và ${charCount} nhân vật!`, "success", 3200);
+      }
     } catch (err) {
       UI.toast(err.message || "Không thể nhập tệp JSON.", "error", 3600);
     }
@@ -1897,6 +1964,18 @@
     $("#setting-temperature").addEventListener("input", (e) => {
       $("#setting-temperature-val").textContent = Number(e.target.value).toFixed(2);
     });
+    const topPInput = $("#setting-top-p");
+    if (topPInput) {
+      topPInput.addEventListener("input", (e) => {
+        $("#setting-top-p-val").textContent = Number(e.target.value).toFixed(2);
+      });
+    }
+    const topKInput = $("#setting-top-k");
+    if (topKInput) {
+      topKInput.addEventListener("input", (e) => {
+        $("#setting-top-k-val").textContent = e.target.value || "0";
+      });
+    }
     $("#setting-max-tokens").addEventListener("input", (e) => {
       $("#setting-max-tokens-num").value = e.target.value;
       $("#setting-max-tokens-val").textContent = e.target.value;
@@ -1904,7 +1983,7 @@
     $("#setting-max-tokens-num").addEventListener("input", (e) => {
       const val = e.target.value;
       $("#setting-max-tokens-val").textContent = val || "0";
-      if (Number(val) <= 8192) $("#setting-max-tokens").value = val;
+      if (Number(val) <= 65536) $("#setting-max-tokens").value = val;
     });
     $("#toggle-enter-send").addEventListener("click", (e) => {
       const btn = e.currentTarget;

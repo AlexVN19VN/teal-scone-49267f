@@ -203,7 +203,7 @@
       <div class="drawer-brand">
         <span class="drawer-brand-dot" aria-hidden="true"></span>
         <span>Gemini Chat</span>
-        <span id="app-version-tag" class="drawer-key-tag">v0.1.1</span>
+        <span id="app-version-tag" class="drawer-key-tag">v0.1.2</span>
       </div>
       <button id="btn-close-drawer" type="button" class="icon-btn" aria-label="Đóng menu">
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -415,9 +415,9 @@
           <div class="field-group">
             <label for="setting-temperature" class="field-label">
               <span>Temperature (Độ sáng tạo)</span>
-              <span id="setting-temperature-val" class="field-label-value">0.70</span>
+              <span id="setting-temperature-val" class="field-label-value">1.00</span>
             </label>
-            <input id="setting-temperature" type="range" class="range-input" min="0" max="2" step="0.05" value="0.7" />
+            <input id="setting-temperature" type="range" class="range-input" min="0" max="2" step="0.05" value="1.0" />
             <div class="range-ticks">
               <span>Chính xác (0)</span>
               <span>Cân bằng (1)</span>
@@ -426,12 +426,42 @@
           </div>
 
           <div class="field-group">
+            <label for="setting-thinking-level" class="field-label">
+              <span>Mức suy nghĩ (Thinking)</span>
+            </label>
+            <select id="setting-thinking-level" class="select-box">
+              <option value="MINIMAL">Minimal — Nhanh nhất (gần như tắt)</option>
+              <option value="LOW">Low — Nhanh, ít token</option>
+              <option value="MEDIUM" selected>Medium — Cân bằng tốc độ &amp; chất lượng</option>
+              <option value="HIGH">High — Suy nghĩ sâu (chậm hơn)</option>
+              <option value="XHIGH">XHigh — Tối đa (Helium / Hydrogen / Neon)</option>
+            </select>
+            <span class="field-hint">Tự điều chỉnh an toàn nếu model hiện tại không hỗ trợ mức đã chọn.</span>
+          </div>
+
+          <div class="field-group">
+            <label for="setting-top-p" class="field-label">
+              <span>Top P</span>
+              <span id="setting-top-p-val" class="field-label-value">0.95</span>
+            </label>
+            <input id="setting-top-p" type="range" class="range-input" min="0.05" max="1" step="0.01" value="0.95" />
+          </div>
+
+          <div class="field-group">
+            <label for="setting-top-k" class="field-label">
+              <span>Top K</span>
+              <span id="setting-top-k-val" class="field-label-value">64</span>
+            </label>
+            <input id="setting-top-k" type="number" class="input-box" min="1" max="500" step="1" value="64" style="min-height:42px;" />
+          </div>
+
+          <div class="field-group">
             <label for="setting-max-tokens" class="field-label">
               <span>Max Output Tokens</span>
-              <span id="setting-max-tokens-val" class="field-label-value">4096</span>
+              <span id="setting-max-tokens-val" class="field-label-value">65536</span>
             </label>
-            <input id="setting-max-tokens" type="range" class="range-input" min="256" max="8192" step="256" value="4096" />
-            <input id="setting-max-tokens-num" type="number" class="input-box" min="64" max="65536" step="64" value="4096" style="min-height:42px;" />
+            <input id="setting-max-tokens" type="range" class="range-input" min="256" max="65536" step="256" value="65536" />
+            <input id="setting-max-tokens-num" type="number" class="input-box" min="64" max="65536" step="64" value="65536" style="min-height:42px;" />
           </div>
 
           <div class="field-group">
@@ -529,8 +559,8 @@
             </svg>
           </div>
           <div class="action-tile-info">
-            <div class="action-tile-title">Nhập bản sao lưu (.json)</div>
-            <div class="action-tile-desc">Gộp thêm dữ liệu từ file sao lưu đã xuất</div>
+            <div class="action-tile-title">Nhập dữ liệu (.json)</div>
+            <div class="action-tile-desc">Hỗ trợ cả bản sao lưu của app và JSON từ Google AI Studio</div>
           </div>
           <input id="input-import-json" type="file" accept=".json,application/json" class="sr-only" />
         </label>

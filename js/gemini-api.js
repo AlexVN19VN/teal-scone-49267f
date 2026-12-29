@@ -447,8 +447,10 @@ window.GeminiAPI = (function () {
     model,
     messages,
     systemPrompt,
-    temperature = 0.7,
-    maxOutputTokens = 8192,
+    temperature = 1.0,
+    topP = 0.95,
+    topK = 64,
+    maxOutputTokens = 65536,
     thinkingLevel,
     signal,
     onChunk,
@@ -469,9 +471,19 @@ window.GeminiAPI = (function () {
 
     // Dựng body chuẩn Google Gemini v1beta
     const generationConfig = {
-      temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
-      maxOutputTokens: Math.max(64, parseInt(maxOutputTokens, 10) || 8192),
+      temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 1.0,
+      maxOutputTokens: Math.min(1048576, Math.max(64, parseInt(maxOutputTokens, 10) || 65536)),
     };
+
+    const numTopP = Number(topP);
+    if (Number.isFinite(numTopP) && numTopP > 0 && numTopP <= 1) {
+      generationConfig.topP = numTopP;
+    }
+
+    const intTopK = parseInt(topK, 10);
+    if (Number.isFinite(intTopK) && intTopK >= 1) {
+      generationConfig.topK = intTopK;
+    }
 
     const thinkingConfig = resolveThinkingConfig(cleanModel, thinkingLevel);
     if (thinkingConfig) {
