@@ -402,13 +402,54 @@ window.GeminiAPI = (function () {
    * @param {Function} params.onChunk - Callback ({ deltaText, deltaThought, finishReason })
    * @returns {Promise<{ text: string, thought: string, finishReason: string }>}
    */
+  /**
+   * Tạo cấu hình thinkingConfig an toàn cho các model Gemini 4 / Gemini 3.
+   * Mặc định dùng MEDIUM (thay vì HIGH mặc định của Helium/Hydrogen/Neon) để giảm mạnh thời gian chờ.
+   */
+  function resolveThinkingConfig(modelId, requestedLevel) {
+    const id = String(modelId || "").replace(/^models\//, "").toLowerCase().trim();
+    const supportsThinkingLevel =
+      id.includes("helium") || id.startsWith("gemini-4") || id.startsWith("gemini-3");
+    if (!supportsThinkingLevel) return null;
+
+    const validLevels = ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"];
+    let level = String(
+      requestedLevel || window.AppConfig.DEFAULT_SETTINGS.thinkingLevel || "MEDIUM"
+    )
+      .toUpperCase()
+      .trim();
+
+    if (!validLevels.includes(level)) level = "MEDIUM";
+
+    // Các model không hỗ trợ MINIMAL -> tự động chuyển sang LOW để tránh lỗi HTTP 400
+    const noMinimal =
+      id.includes("hydrogen") ||
+      id.includes("neon") ||
+      id.includes("carbon") ||
+      id.startsWith("gemini-3.8-flash") ||
+      id.startsWith("gemini-3.1-pro");
+    if (level === "MINIMAL" && noMinimal) {
+      level = "LOW";
+    }
+
+    // Chỉ Helium, Hydrogen, Neon hỗ trợ XHIGH -> tự hạ về HIGH cho các model khác
+    const supportsXhigh =
+      id.includes("helium") || id.includes("hydrogen") || id.includes("neon");
+    if (level === "XHIGH" && !supportsXhigh) {
+      level = "HIGH";
+    }
+
+    return { thinkingLevel: level };
+  }
+
   async function streamGenerateContent({
     apiKey,
     model,
     messages,
     systemPrompt,
     temperature = 0.7,
-    maxOutputTokens = 4096,
+    maxOutputTokens = 8192,
+    thinkingLevel,
     signal,
     onChunk,
   }) {
@@ -427,12 +468,19 @@ window.GeminiAPI = (function () {
     }
 
     // Dựng body chuẩn Google Gemini v1beta
+    const generationConfig = {
+      temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
+      maxOutputTokens: Math.max(64, parseInt(maxOutputTokens, 10) || 8192),
+    };
+
+    const thinkingConfig = resolveThinkingConfig(cleanModel, thinkingLevel);
+    if (thinkingConfig) {
+      generationConfig.thinkingConfig = thinkingConfig;
+    }
+
     const payload = {
       contents,
-      generationConfig: {
-        temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
-        maxOutputTokens: Math.max(64, parseInt(maxOutputTokens, 10) || 4096),
-      },
+      generationConfig,
     };
 
     const trimmedSystem = String(systemPrompt || "").trim();
@@ -610,5 +658,6 @@ window.GeminiAPI = (function () {
     normalizeModelsList,
     isDeprecatedModelId,
     pickPreferredModel,
+    resolveThinkingConfig,
   };
 })();

@@ -471,13 +471,18 @@
     return Math.max(0, Math.floor((Date.now() - state.streamingStartedAt) / 1000));
   }
 
-  function formatThinkingLabel(seconds) {
-    return `Thinking.... trong ${seconds} giây`;
+  function formatThinkingLabel(seconds, isStreamingText = false) {
+    return isStreamingText
+      ? `Đang trả lời... (${seconds} giây)`
+      : `Thinking.... trong ${seconds} giây`;
   }
 
   function updateThinkingLabels() {
     if (!state.isStreaming || !state.streamingNodeId) return;
-    const text = formatThinkingLabel(getStreamingElapsedSeconds());
+    const conv = getActiveChat();
+    const node = conv?.nodes?.[state.streamingNodeId];
+    const isStreamingText = Boolean(node && node.text);
+    const text = formatThinkingLabel(getStreamingElapsedSeconds(), isStreamingText);
     const msgEl = $(`.msg[data-msg-id="${CSS.escape(state.streamingNodeId)}"]`);
     if (!msgEl) return;
     $$(".js-thinking-label", msgEl).forEach((el) => {
@@ -488,8 +493,9 @@
   /** Xây dựng nội dung bên trong block tin nhắn AI (hỗ trợ cập nhật mượt lúc stream) */
   function buildModelBodyHtml(node, isCurrentlyStreaming) {
     let html = "";
+    const isStreamingText = Boolean(isCurrentlyStreaming && node.text);
     const thinkingLabel = isCurrentlyStreaming
-      ? formatThinkingLabel(getStreamingElapsedSeconds())
+      ? formatThinkingLabel(getStreamingElapsedSeconds(), isStreamingText)
       : "";
 
     // Khối quá trình suy nghĩ (nếu model trả về part.thought)
@@ -1275,6 +1281,7 @@
         systemPrompt,
         temperature: state.settings.temperature,
         maxOutputTokens: state.settings.maxOutputTokens,
+        thinkingLevel: state.settings.thinkingLevel,
         signal: state.abortController.signal,
         onChunk: ({ fullText, fullThought, finishReason }) => {
           aiNode.text = fullText;
@@ -1501,7 +1508,9 @@
     const enterToSend = $("#toggle-enter-send").classList.contains("is-on");
 
     state.settings = {
+      ...state.settings,
       model: chosenModel,
+      thinkingLevel: state.settings.thinkingLevel || Config.DEFAULT_SETTINGS.thinkingLevel,
       temperature: temp,
       maxOutputTokens: maxTok,
       defaultSystemPrompt: defaultPrompt,
