@@ -6,7 +6,7 @@
  */
 window.AppConfig = {
   // Phiên bản ứng dụng hiện tại
-  APP_VERSION: "0.1.2",
+  APP_VERSION: "0.2.0",
 
   // Endpoint gốc của Google Gemini REST API
   GEMINI_API_BASE: "https://generativelanguage.googleapis.com/v1beta",
@@ -14,12 +14,28 @@ window.AppConfig = {
   // Thời gian chờ tối đa khi xác thực API Key hoặc tải danh sách model (ms)
   AUTH_TIMEOUT_MS: 15000,
 
+  // Ngưỡng token đề xuất tóm tắt cuộc trò chuyện (400k - 500k)
+  SUMMARY_TOKEN_THRESHOLD: 400000,
+
+  // Chu kỳ reset hạn mức quota (7 ngày)
+  QUOTA_RESET_MS: 7 * 24 * 60 * 60 * 1000,
+
+  // Giới hạn quota mặc định (0 = chưa thiết lập, người dùng tự nhập nếu API không trả header)
+  DEFAULT_QUOTA_LIMITS: {
+    tpmLimit: 0,
+    rpmLimit: 0,
+    rpdLimit: 0,
+    weeklyTokenLimit: 0,
+    weeklyRequestLimit: 0,
+  },
+
   // Các khóa lưu trữ trong localStorage
   STORAGE_KEYS: {
     API_KEY: "gemini_chat_api_key_v1",
     SETTINGS: "gemini_chat_settings_v1",
     ACTIVE_CHAT_ID: "gemini_chat_active_id_v1",
     MODELS_CACHE: "gemini_chat_models_cache_v1",
+    QUOTA_STATE: "gemini_chat_quota_v1",
     FALLBACK_DB: "gemini_chat_fallback_db_v1", // Chỉ dùng khi trình duyệt chặn IndexedDB
   },
 
@@ -31,6 +47,7 @@ window.AppConfig = {
     topP: 0.95,
     topK: 64,
     maxOutputTokens: 65536,
+    activePersonaId: null,
     defaultSystemPrompt:
       "Bạn là một trợ lý AI thông minh, ngắn gọn, rõ ràng và hữu ích. Luôn trả lời bằng ngôn ngữ mà người dùng sử dụng (mặc định tiếng Việt). Trình bày Markdown mạch lạc khi phù hợp.",
     enterToSend: true,

@@ -531,6 +531,44 @@ window.GeminiAPI = (function () {
       throw createApiError("Trình duyệt không hỗ trợ đọc dữ liệu streaming.", "STREAM_UNSUPPORTED");
     }
 
+    // Tự động đọc header rate-limit/quota nếu API hoặc proxy có trả về
+    const readPositiveHeaderInt = (names) => {
+      if (!response.headers || typeof response.headers.get !== "function") return 0;
+      for (const name of names) {
+        const val = response.headers.get(name);
+        if (!val) continue;
+        const n = parseInt(val, 10);
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      return 0;
+    };
+
+    const rateLimitHeaders = {
+      rpmLimit: readPositiveHeaderInt([
+        "x-ratelimit-limit-requests",
+        "x-rate-limit-limit-requests",
+        "ratelimit-limit",
+      ]),
+      tpmLimit: readPositiveHeaderInt([
+        "x-ratelimit-limit-tokens",
+        "x-rate-limit-limit-tokens",
+      ]),
+      rpdLimit: readPositiveHeaderInt([
+        "x-ratelimit-limit-requests-day",
+        "x-ratelimit-limit-rpd",
+      ]),
+      rpmRemaining: readPositiveHeaderInt([
+        "x-ratelimit-remaining-requests",
+        "ratelimit-remaining",
+      ]),
+      tpmRemaining: readPositiveHeaderInt([
+        "x-ratelimit-remaining-tokens",
+      ]),
+    };
+    const hasAutoQuota = Boolean(
+      rateLimitHeaders.rpmLimit || rateLimitHeaders.tpmLimit || rateLimitHeaders.rpdLimit
+    );
+
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8");
 
@@ -539,6 +577,7 @@ window.GeminiAPI = (function () {
     let fullThought = "";
     let lastFinishReason = "";
     let blockReason = "";
+    let lastUsage = null;
 
     // Hàm parse từng dòng `data: {...}` trong buffer SSE
     const processLine = (line) => {
@@ -569,6 +608,15 @@ window.GeminiAPI = (function () {
         blockReason = data.promptFeedback.blockReason;
       }
 
+      if (data.usageMetadata && typeof data.usageMetadata === "object") {
+        lastUsage = {
+          promptTokenCount: Number(data.usageMetadata.promptTokenCount) || 0,
+          candidatesTokenCount: Number(data.usageMetadata.candidatesTokenCount) || 0,
+          thoughtsTokenCount: Number(data.usageMetadata.thoughtsTokenCount) || 0,
+          totalTokenCount: Number(data.usageMetadata.totalTokenCount) || 0,
+        };
+      }
+
       const candidate = data.candidates?.[0];
       if (!candidate) return;
 
@@ -582,7 +630,7 @@ window.GeminiAPI = (function () {
 
       for (const part of parts) {
         if (!part || typeof part.text !== "string") continue;
-        // Các model có thinking mode (như Gemini 2.5) gắn cờ `part.thought === true`
+        // Các model có thinking mode gắn cờ `part.thought === true`
         if (part.thought) {
           deltaThought += part.text;
         } else {
@@ -590,7 +638,7 @@ window.GeminiAPI = (function () {
         }
       }
 
-      if (deltaText || deltaThought || candidate.finishReason) {
+      if (deltaText || deltaThought || candidate.finishReason || data.usageMetadata) {
         fullText += deltaText;
         fullThought += deltaThought;
         if (typeof onChunk === "function") {
@@ -600,6 +648,7 @@ window.GeminiAPI = (function () {
             fullText,
             fullThought,
             finishReason: lastFinishReason,
+            usageMetadata: lastUsage,
           });
         }
       }
@@ -631,6 +680,8 @@ window.GeminiAPI = (function () {
       if (err.code) {
         if (fullText && !err.partialText) err.partialText = fullText;
         if (fullThought && !err.partialThought) err.partialThought = fullThought;
+        if (lastUsage && !err.usageMetadata) err.usageMetadata = lastUsage;
+        if (hasAutoQuota && !err.rateLimitHeaders) err.rateLimitHeaders = rateLimitHeaders;
         throw err;
       }
       if (err.name === "AbortError") {
@@ -638,6 +689,8 @@ window.GeminiAPI = (function () {
         const abortedErr = createApiError("Đã dừng tạo câu trả lời.", "ABORTED");
         abortedErr.partialText = fullText;
         abortedErr.partialThought = fullThought;
+        abortedErr.usageMetadata = lastUsage;
+        abortedErr.rateLimitHeaders = hasAutoQuota ? rateLimitHeaders : null;
         throw abortedErr;
       }
       const netErr = createApiError(
@@ -646,6 +699,8 @@ window.GeminiAPI = (function () {
       );
       netErr.partialText = fullText;
       netErr.partialThought = fullThought;
+      netErr.usageMetadata = lastUsage;
+      netErr.rateLimitHeaders = hasAutoQuota ? rateLimitHeaders : null;
       throw netErr;
     }
 
@@ -661,7 +716,23 @@ window.GeminiAPI = (function () {
       text: fullText,
       thought: fullThought,
       finishReason: lastFinishReason,
+      usageMetadata: lastUsage,
+      rateLimitHeaders: hasAutoQuota ? rateLimitHeaders : null,
     };
+  }
+
+  /**
+   * Ước lượng nhanh số token của văn bản tiếng Việt / tiếng Anh / code
+   * khi chưa có usageMetadata trực tiếp từ API.
+   */
+  function estimateTokens(text) {
+    const s = String(text || "");
+    if (!s.trim()) return 0;
+    const len = s.length;
+    // Tiếng Việt có dấu/ký tự Unicode thường tốn nhiều token hơn ASCII thuần
+    const nonAscii = (s.match(/[^\x00-\x7F]/g) || []).length;
+    const ascii = len - nonAscii;
+    return Math.ceil(ascii / 4 + nonAscii / 2.6);
   }
 
   return {
@@ -671,5 +742,6 @@ window.GeminiAPI = (function () {
     isDeprecatedModelId,
     pickPreferredModel,
     resolveThinkingConfig,
+    estimateTokens,
   };
 })();

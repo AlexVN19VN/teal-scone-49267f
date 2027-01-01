@@ -1,4 +1,4 @@
-# Gemini Chat (Mobile-First SPA) — v0.1.2
+# Gemini Chat (Mobile-First SPA) — v0.2.0
 
 Ứng dụng web Chat AI hoàn chỉnh sử dụng **HTML/CSS/JS thuần** (không cần bước build), thiết kế tối giản chế độ tối (Dark Mode) và ưu tiên trải nghiệm **điện thoại di động** (`100dvh`, `safe-area-inset`, `visualViewport` khi mở bàn phím ảo, cử chỉ vuốt mép mở sidebar, Bottom Sheet native).
 

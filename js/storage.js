@@ -9,11 +9,20 @@
 window.AppStorage = (function () {
   "use strict";
 
-  const { STORAGE_KEYS, DEFAULT_SETTINGS, DEFAULT_CHARACTERS } = window.AppConfig;
+  const {
+    STORAGE_KEYS,
+    DEFAULT_SETTINGS,
+    DEFAULT_CHARACTERS,
+    QUOTA_RESET_MS,
+    DEFAULT_QUOTA_LIMITS,
+    AVATAR_EMOJIS,
+    AVATAR_COLORS,
+  } = window.AppConfig;
   const DB_NAME = "gemini_mobile_chat_db";
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   const STORE_CONVS = "conversations";
   const STORE_CHARS = "characters";
+  const STORE_PERSONAS = "personas";
 
   let dbInstance = null;
   let useFallback = false;
@@ -101,7 +110,156 @@ window.AppStorage = (function () {
   }
 
   // --------------------------------------------------------------------------
-  // 2. INDEXEDDB (Hội thoại & Nhân vật) kèm fallback localStorage
+  // 1b. THEO DÕI HẠN MỨC QUOTA (Tự reset sau 7 ngày)
+  // --------------------------------------------------------------------------
+
+  function getLocalDayKey(ts = Date.now()) {
+    const d = new Date(ts);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function createFreshQuotaState(existingLimits = null, now = Date.now()) {
+    const resetMs = Number(QUOTA_RESET_MS) || 7 * 24 * 60 * 60 * 1000;
+    return {
+      limits: {
+        ...DEFAULT_QUOTA_LIMITS,
+        ...(existingLimits && typeof existingLimits === "object" ? existingLimits : {}),
+      },
+      autoDetected: false,
+      lastAutoSource: "",
+      cycleStartAt: now,
+      cycleResetAt: now + resetMs,
+      weeklyTokens: 0,
+      weeklyRequests: 0,
+      dailyKey: getLocalDayKey(now),
+      dailyRequests: 0,
+      dailyTokens: 0,
+      // Mảng log các request trong vòng 60s để ước lượng TPM/RPM trượt
+      minuteEvents: [],
+      lastUpdatedAt: now,
+    };
+  }
+
+  function normalizeQuotaState(raw, now = Date.now()) {
+    const base = createFreshQuotaState(raw?.limits, now);
+    if (!raw || typeof raw !== "object") return base;
+
+    const resetMs = Number(QUOTA_RESET_MS) || 7 * 24 * 60 * 60 * 1000;
+    const cycleResetAt = Number(raw.cycleResetAt) || 0;
+
+    // Tự động reset toàn bộ chu kỳ 7 ngày khi đến hạn
+    if (!cycleResetAt || now >= cycleResetAt) {
+      const fresh = createFreshQuotaState(raw.limits, now);
+      fresh.autoDetected = Boolean(raw.autoDetected);
+      fresh.lastAutoSource = raw.lastAutoSource || "";
+      return fresh;
+    }
+
+    const todayKey = getLocalDayKey(now);
+    const isSameDay = raw.dailyKey === todayKey;
+    const minuteCutoff = now - 60000;
+    const minuteEvents = Array.isArray(raw.minuteEvents)
+      ? raw.minuteEvents.filter((ev) => ev && Number(ev.ts) >= minuteCutoff)
+      : [];
+
+    return {
+      limits: {
+        tpmLimit: Math.max(0, parseInt(raw.limits?.tpmLimit, 10) || 0),
+        rpmLimit: Math.max(0, parseInt(raw.limits?.rpmLimit, 10) || 0),
+        rpdLimit: Math.max(0, parseInt(raw.limits?.rpdLimit, 10) || 0),
+        weeklyTokenLimit: Math.max(0, parseInt(raw.limits?.weeklyTokenLimit, 10) || 0),
+        weeklyRequestLimit: Math.max(0, parseInt(raw.limits?.weeklyRequestLimit, 10) || 0),
+      },
+      autoDetected: Boolean(raw.autoDetected),
+      lastAutoSource: typeof raw.lastAutoSource === "string" ? raw.lastAutoSource : "",
+      cycleStartAt: Number(raw.cycleStartAt) || cycleResetAt - resetMs,
+      cycleResetAt,
+      weeklyTokens: Math.max(0, Number(raw.weeklyTokens) || 0),
+      weeklyRequests: Math.max(0, Number(raw.weeklyRequests) || 0),
+      dailyKey: todayKey,
+      dailyRequests: isSameDay ? Math.max(0, Number(raw.dailyRequests) || 0) : 0,
+      dailyTokens: isSameDay ? Math.max(0, Number(raw.dailyTokens) || 0) : 0,
+      minuteEvents,
+      lastUpdatedAt: Number(raw.lastUpdatedAt) || now,
+    };
+  }
+
+  function getQuotaState() {
+    const now = Date.now();
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.QUOTA_STATE);
+      const parsed = raw ? JSON.parse(raw) : null;
+      const state = normalizeQuotaState(parsed, now);
+      // Nếu vừa tự reset chu kỳ 7 ngày hoặc sang ngày mới thì lưu lại luôn
+      if (!parsed || state.cycleResetAt !== parsed.cycleResetAt || state.dailyKey !== parsed.dailyKey) {
+        saveQuotaState(state);
+      }
+      return state;
+    } catch {
+      return createFreshQuotaState(null, now);
+    }
+  }
+
+  function saveQuotaState(quotaState) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.QUOTA_STATE, JSON.stringify(quotaState));
+    } catch (err) {
+      console.error("Không thể lưu trạng thái quota:", err);
+    }
+  }
+
+  function recordQuotaUsage({ totalTokens = 0, rateLimitHeaders = null } = {}) {
+    const now = Date.now();
+    const state = getQuotaState();
+    const tokens = Math.max(0, Math.round(Number(totalTokens) || 0));
+
+    state.weeklyRequests += 1;
+    state.weeklyTokens += tokens;
+    state.dailyRequests += 1;
+    state.dailyTokens += tokens;
+    state.minuteEvents = state.minuteEvents.filter((ev) => ev && Number(ev.ts) >= now - 60000);
+    state.minuteEvents.push({ ts: now, tokens });
+    state.lastUpdatedAt = now;
+
+    // Nếu API / proxy trả header rate-limit thì tự động cập nhật trần quota
+    if (rateLimitHeaders && typeof rateLimitHeaders === "object") {
+      let updatedAuto = false;
+      if (rateLimitHeaders.tpmLimit > 0) {
+        state.limits.tpmLimit = rateLimitHeaders.tpmLimit;
+        updatedAuto = true;
+      }
+      if (rateLimitHeaders.rpmLimit > 0) {
+        state.limits.rpmLimit = rateLimitHeaders.rpmLimit;
+        updatedAuto = true;
+      }
+      if (rateLimitHeaders.rpdLimit > 0) {
+        state.limits.rpdLimit = rateLimitHeaders.rpdLimit;
+        updatedAuto = true;
+      }
+      if (updatedAuto) {
+        state.autoDetected = true;
+        state.lastAutoSource = "HTTP Header";
+      }
+    }
+
+    saveQuotaState(state);
+    return state;
+  }
+
+  function resetQuotaUsage() {
+    const current = getQuotaState();
+    const fresh = createFreshQuotaState(current.limits, Date.now());
+    fresh.autoDetected = current.autoDetected;
+    fresh.lastAutoSource = current.lastAutoSource;
+    saveQuotaState(fresh);
+    return fresh;
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. INDEXEDDB (Hội thoại, Persona/OC & Nhân vật) kèm fallback localStorage
   // --------------------------------------------------------------------------
 
   function openDB() {
@@ -122,6 +280,9 @@ window.AppStorage = (function () {
           }
           if (!db.objectStoreNames.contains(STORE_CHARS)) {
             db.createObjectStore(STORE_CHARS, { keyPath: "id" });
+          }
+          if (!db.objectStoreNames.contains(STORE_PERSONAS)) {
+            db.createObjectStore(STORE_PERSONAS, { keyPath: "id" });
           }
         };
 
@@ -146,14 +307,15 @@ window.AppStorage = (function () {
   function readFallbackData() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.FALLBACK_DB);
-      if (!raw) return { conversations: [], characters: [] };
+      if (!raw) return { conversations: [], characters: [], personas: [] };
       const data = JSON.parse(raw);
       return {
         conversations: Array.isArray(data.conversations) ? data.conversations : [],
         characters: Array.isArray(data.characters) ? data.characters : [],
+        personas: Array.isArray(data.personas) ? data.personas : [],
       };
     } catch {
-      return { conversations: [], characters: [] };
+      return { conversations: [], characters: [], personas: [] };
     }
   }
 
@@ -260,6 +422,15 @@ window.AppStorage = (function () {
   const saveCharacter = (char) => idbPut(STORE_CHARS, char);
   const deleteCharacter = (id) => idbDelete(STORE_CHARS, id);
 
+  // API thao tác Persona / OC
+  async function loadPersonas() {
+    const list = await idbGetAll(STORE_PERSONAS);
+    return list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  const savePersona = (persona) => idbPut(STORE_PERSONAS, persona);
+  const deletePersona = (id) => idbDelete(STORE_PERSONAS, id);
+
   // --------------------------------------------------------------------------
   // 3. XUẤT / NHẬP DỮ LIỆU (JSON & MARKDOWN)
   // --------------------------------------------------------------------------
@@ -296,11 +467,11 @@ window.AppStorage = (function () {
   }
 
   /** Đóng gói toàn bộ dữ liệu để xuất file JSON (tuyệt đối KHÔNG xuất API Key) */
-  function buildBackupPayload(conversations, characters, settings) {
+  function buildBackupPayload(conversations, characters, settings, personas = []) {
     return JSON.stringify(
       {
         app: "gemini-mobile-chat",
-        version: 1,
+        version: 2,
         exportedAt: new Date().toISOString(),
         settings: {
           model: settings.model,
@@ -309,9 +480,11 @@ window.AppStorage = (function () {
           topP: settings.topP,
           topK: settings.topK,
           maxOutputTokens: settings.maxOutputTokens,
+          activePersonaId: settings.activePersonaId || null,
           defaultSystemPrompt: settings.defaultSystemPrompt,
           enterToSend: settings.enterToSend,
         },
+        personas,
         characters,
         conversations,
       },
@@ -379,11 +552,28 @@ window.AppStorage = (function () {
     return fallbackMs;
   }
 
+  /** Tìm tên nhân vật RP tiếp theo không trùng (RP1, RP2, RP3...) */
+  function getNextRpCharacterName(existingCharacters = []) {
+    let maxNum = 0;
+    for (const ch of existingCharacters) {
+      const m = String(ch?.name || "").trim().match(/^rp\s*(\d+)$/i);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    return `RP${maxNum + 1}`;
+  }
+
   /**
    * Chuyển đổi JSON xuất từ Google AI Studio (`runSettings`, `systemInstruction`, `chunkedPrompt`)
-   * sang định dạng hội thoại dạng cây (`nodes`) của ứng dụng.
+   * sang định dạng hội thoại dạng cây (`nodes`) + 1 nhân vật mới (RP1, RP2, ...) của ứng dụng.
    */
-  function parseGoogleAIStudioPayload(parsed, fallbackTitle = "Google AI Studio") {
+  function parseGoogleAIStudioPayload(
+    parsed,
+    fallbackTitle = "Google AI Studio",
+    existingCharacters = []
+  ) {
     const rs = parsed.runSettings && typeof parsed.runSettings === "object" ? parsed.runSettings : {};
     const sysPrompt = extractSystemInstructionText(parsed.systemInstruction);
     const rawChunks = Array.isArray(parsed.chunkedPrompt?.chunks)
@@ -415,10 +605,12 @@ window.AppStorage = (function () {
     const nodes = {};
     let parentId = null;
     let pendingThought = "";
+    let pendingTokenCount = 0;
+    let totalImportedTokens = 0;
     let lastTs = Date.now() - rawChunks.length * 1000;
     let firstUserText = "";
 
-    const appendNode = ({ role, text, thought, finishReason, createTime }) => {
+    const appendNode = ({ role, text, thought, finishReason, createTime, tokenCount }) => {
       const id = makeImportId("msg");
       const parsedTs = parseTimestampMs(createTime, lastTs + 1);
       const createdAt = parsedTs > lastTs ? parsedTs : lastTs + 1;
@@ -431,6 +623,10 @@ window.AppStorage = (function () {
         text: text || "",
         createdAt,
       };
+      if (Number.isFinite(tokenCount) && tokenCount > 0) {
+        node.tokenCount = Math.round(tokenCount);
+        totalImportedTokens += node.tokenCount;
+      }
       if (role === "model") {
         node.thought = thought || "";
         node.model = importedSettings.model || DEFAULT_SETTINGS.model;
@@ -450,6 +646,7 @@ window.AppStorage = (function () {
     for (const chunk of rawChunks) {
       if (!chunk || (chunk.role !== "user" && chunk.role !== "model")) continue;
       const { text, thought } = extractChunkContent(chunk);
+      const chunkTokens = Number(chunk.tokenCount) > 0 ? Number(chunk.tokenCount) : 0;
 
       if (chunk.role === "user") {
         if (pendingThought) {
@@ -459,31 +656,38 @@ window.AppStorage = (function () {
             thought: pendingThought,
             finishReason: "",
             createTime: chunk.createTime,
+            tokenCount: pendingTokenCount,
           });
           pendingThought = "";
+          pendingTokenCount = 0;
         }
         if (!text.trim()) continue;
         appendNode({
           role: "user",
           text,
           createTime: chunk.createTime,
+          tokenCount: chunkTokens,
         });
       } else {
         // Chunk model dạng thought riêng -> gom lại để gắn vào câu trả lời model kế tiếp
         if (chunk.isThought || (thought && !text.trim())) {
           pendingThought = pendingThought ? `${pendingThought}\n\n${thought}` : thought;
+          pendingTokenCount += chunkTokens;
           continue;
         }
         if (!text.trim() && !thought && !pendingThought) continue;
 
         const mergedThought = [pendingThought, thought].filter(Boolean).join("\n\n");
+        const mergedTokens = pendingTokenCount + chunkTokens;
         pendingThought = "";
+        pendingTokenCount = 0;
         appendNode({
           role: "model",
           text,
           thought: mergedThought,
           finishReason: typeof chunk.finishReason === "string" ? chunk.finishReason : "",
           createTime: chunk.createTime,
+          tokenCount: mergedTokens,
         });
       }
     }
@@ -495,6 +699,7 @@ window.AppStorage = (function () {
         thought: pendingThought,
         finishReason: "",
         createTime: null,
+        tokenCount: pendingTokenCount,
       });
     }
 
@@ -504,12 +709,33 @@ window.AppStorage = (function () {
         "Google AI Studio";
 
     const now = Date.now();
+    // Luôn tạo 1 nhân vật MỚI (RP1, RP2, ...) để không bao giờ ghi đè lên nhân vật có sẵn
+    const rpName = getNextRpCharacterName(existingCharacters);
+    const paletteIdx = existingCharacters.length;
+    const emojis = Array.isArray(AVATAR_EMOJIS) && AVATAR_EMOJIS.length ? AVATAR_EMOJIS : ["✦"];
+    const colors = Array.isArray(AVATAR_COLORS) && AVATAR_COLORS.length ? AVATAR_COLORS : ["#1a2e2b"];
+    const newChar = {
+      id: makeImportId("char"),
+      name: rpName,
+      description: `Nhập từ Google AI Studio${fallbackTitle ? ` (${String(fallbackTitle).replace(/\.json$/i, "").slice(0, 32)})` : ""}`,
+      emoji: emojis[(paletteIdx + 3) % emojis.length] || "✦",
+      color: colors[paletteIdx % colors.length] || "#1a2e2b",
+      avatarImage: null,
+      systemPrompt: sysPrompt || "",
+      isDefault: false,
+      createdAt: now,
+    };
+
     const conv = {
       id: makeImportId("chat"),
       title: cleanTitle,
-      characterId: DEFAULT_CHARACTERS[0]?.id || null,
+      characterId: newChar.id,
+      personaId: null,
       model: importedSettings.model || DEFAULT_SETTINGS.model,
-      customSystemPrompt: sysPrompt,
+      customSystemPrompt: null, // Kế thừa trực tiếp từ nhân vật RP mới tạo
+      lastUsageTotalTokens: totalImportedTokens > 0 ? totalImportedTokens : 0,
+      lastUsageNodeCount: totalImportedTokens > 0 ? Object.keys(nodes).length : 0,
+      summaryDismissedAt: 0,
       nodes,
       currentLeafId: parentId,
       createdAt: Object.values(nodes)[0]?.createdAt || now,
@@ -523,13 +749,14 @@ window.AppStorage = (function () {
     return {
       format: "google-ai-studio",
       conversations: [conv],
-      characters: [],
+      characters: [newChar],
+      personas: [],
       settings: Object.keys(importedSettings).length ? importedSettings : null,
     };
   }
 
   /** Kiểm tra và parse file JSON import (hỗ trợ cả backup của app và JSON từ Google AI Studio) */
-  function parseBackupPayload(jsonText, fallbackTitle = "") {
+  function parseBackupPayload(jsonText, fallbackTitle = "", existingCharacters = []) {
     let parsed;
     try {
       parsed = JSON.parse(jsonText);
@@ -546,7 +773,7 @@ window.AppStorage = (function () {
       (parsed.chunkedPrompt && typeof parsed.chunkedPrompt === "object") ||
       (parsed.runSettings && typeof parsed.runSettings === "object" && !Array.isArray(parsed.conversations))
     ) {
-      return parseGoogleAIStudioPayload(parsed, fallbackTitle);
+      return parseGoogleAIStudioPayload(parsed, fallbackTitle, existingCharacters);
     }
 
     const conversations = Array.isArray(parsed.conversations)
@@ -555,15 +782,19 @@ window.AppStorage = (function () {
     const characters = Array.isArray(parsed.characters)
       ? parsed.characters.filter((ch) => ch && ch.id && ch.name)
       : [];
+    const personas = Array.isArray(parsed.personas)
+      ? parsed.personas.filter((p) => p && p.id && p.name)
+      : [];
 
-    if (!conversations.length && !characters.length) {
-      throw new Error("Tệp sao lưu không chứa hội thoại hoặc nhân vật hợp lệ.");
+    if (!conversations.length && !characters.length && !personas.length) {
+      throw new Error("Tệp sao lưu không chứa hội thoại, persona hoặc nhân vật hợp lệ.");
     }
 
     return {
       format: "app-backup",
       conversations,
       characters,
+      personas,
       settings: parsed.settings && typeof parsed.settings === "object" ? parsed.settings : null,
     };
   }
@@ -578,6 +809,10 @@ window.AppStorage = (function () {
     saveActiveChatId,
     getCachedModels,
     saveCachedModels,
+    getQuotaState,
+    saveQuotaState,
+    recordQuotaUsage,
+    resetQuotaUsage,
     loadConversations,
     saveConversation,
     deleteConversation,
@@ -585,6 +820,9 @@ window.AppStorage = (function () {
     loadCharacters,
     saveCharacter,
     deleteCharacter,
+    loadPersonas,
+    savePersona,
+    deletePersona,
     formatConversationToMarkdown,
     buildBackupPayload,
     parseBackupPayload,

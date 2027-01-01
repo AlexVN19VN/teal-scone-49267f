@@ -27,13 +27,15 @@
     settings: { ...Config.DEFAULT_SETTINGS },
     models: [], // Danh sách model lấy từ API (hoặc fallback)
     conversations: [],
+    personas: [],
     characters: [],
     activeChatId: null,
-    drawerTab: "chats", // "chats" | "characters"
+    drawerTab: "chats", // "chats" | "personas" | "characters"
     searchQuery: "",
 
     // Streaming state
     isStreaming: false,
+    isSummarizing: false,
     abortController: null,
     streamingChatId: null,
     streamingNodeId: null,
@@ -47,6 +49,9 @@
     // Đang chỉnh sửa tin nhắn nào
     editingMessageId: null,
 
+    // Chế độ nhập Persona/OC ("form" | "raw")
+    personaMode: "form",
+
     // Trạng thái form chỉnh sửa nhân vật
     charDraft: {
       id: null,
@@ -57,7 +62,7 @@
   };
 
   // --------------------------------------------------------------------------
-  // CÁC HÀM HỖ TRỢ CÂY HỘI THOẠI (BRANCHING)
+  // CÁC HÀM HỖ TRỢ CÂY HỘI THOẠI (BRANCHING) & PERSONA/OC
   // --------------------------------------------------------------------------
 
   /** Lấy object hội thoại đang mở */
@@ -76,8 +81,46 @@
     );
   }
 
-  /** System Prompt hiệu lực cho một cuộc trò chuyện (ưu tiên prompt riêng của chat) */
-  function getEffectiveSystemPrompt(conv) {
+  /** Tìm Persona / OC theo ID */
+  function getPersonaById(id) {
+    if (!id) return null;
+    return state.personas.find((p) => p.id === id) || null;
+  }
+
+  /** Lấy Persona / OC đang áp dụng cho cuộc trò chuyện */
+  function getActivePersona(conv) {
+    if (conv && conv.personaId) {
+      const found = getPersonaById(conv.personaId);
+      if (found) return found;
+    }
+    if (state.settings.activePersonaId) {
+      return getPersonaById(state.settings.activePersonaId);
+    }
+    return null;
+  }
+
+  /** Ghép thông tin Persona / OC thành đoạn chỉ thị gọn gàng gửi kèm System Prompt */
+  function buildPersonaPromptText(persona) {
+    if (!persona) return "";
+    if (persona.mode === "raw" && String(persona.rawText || "").trim()) {
+      const head = persona.name ? `Tên: ${persona.name}\n` : "";
+      return `[Persona / OC của người dùng]\n${head}${String(persona.rawText).trim()}`;
+    }
+
+    const lines = [];
+    if (persona.name) lines.push(`- Tên: ${persona.name}`);
+    if (persona.appearance) lines.push(`- Ngoại hình: ${persona.appearance}`);
+    if (persona.abilities) lines.push(`- Năng lực / Kỹ năng: ${persona.abilities}`);
+    if (persona.bio) lines.push(`- Tính cách & Tiểu sử / Ghi chú: ${persona.bio}`);
+    if (!lines.length && String(persona.rawText || "").trim()) {
+      return `[Persona / OC của người dùng]\n${String(persona.rawText).trim()}`;
+    }
+    if (!lines.length) return "";
+    return `[Persona / OC của người dùng]\n${lines.join("\n")}`;
+  }
+
+  /** System Prompt gốc (không gồm phần tự động ghép Persona/OC) dùng cho ô Cài đặt */
+  function getBaseSystemPrompt(conv) {
     if (conv && typeof conv.customSystemPrompt === "string") {
       return conv.customSystemPrompt;
     }
@@ -86,6 +129,50 @@
       if (char && char.systemPrompt) return char.systemPrompt;
     }
     return state.settings.defaultSystemPrompt || "";
+  }
+
+  /** System Prompt hiệu lực gửi tới API (tự động ghép thêm Persona/OC nếu đang kích hoạt) */
+  function getEffectiveSystemPrompt(conv) {
+    const base = getBaseSystemPrompt(conv).trim();
+    const personaText = buildPersonaPromptText(getActivePersona(conv));
+    if (personaText && base) return `${base}\n\n${personaText}`;
+    return base || personaText || "";
+  }
+
+  /** Format số token gọn đẹp (vd: 12450 -> 12.5k, 425100 -> 425.1k) */
+  function formatCompactTokens(n) {
+    const num = Math.max(0, Math.round(Number(n) || 0));
+    if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M`;
+    if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+    return String(num);
+  }
+
+  /** Tính thống kê token & số tin nhắn user của nhánh đang xem */
+  function computeChatStats(conv) {
+    if (!conv) return { tokens: 0, userCount: 0, isRealTokens: false };
+    const path = getActivePath(conv);
+    const userCount = path.filter((n) => n.role === "user").length;
+    const nodeCount = path.length;
+
+    let estTokens = API.estimateTokens(getEffectiveSystemPrompt(conv));
+    for (const node of path) {
+      if (node.error) continue;
+      if (typeof node.tokenCount === "number" && node.tokenCount > 0) {
+        estTokens += node.tokenCount;
+      } else {
+        estTokens += API.estimateTokens(node.text || "");
+        if (node.thought) estTokens += API.estimateTokens(node.thought);
+      }
+    }
+
+    // Nếu đã có usageMetadata.totalTokenCount từ API và cùng độ dài hội thoại -> ưu tiên số thật
+    const lastReal = Number(conv.lastUsageTotalTokens) || 0;
+    const lastNodeCount = Number(conv.lastUsageNodeCount) || 0;
+    if (lastReal > 0 && lastNodeCount === nodeCount) {
+      return { tokens: lastReal, userCount, isRealTokens: true };
+    }
+
+    return { tokens: Math.max(estTokens, lastReal > 0 && nodeCount >= lastNodeCount ? lastReal : 0), userCount, isRealTokens: false };
   }
 
   /** Model hiệu lực cho cuộc trò chuyện */
@@ -143,8 +230,12 @@
       id,
       title: "Đoạn chat mới",
       characterId: char ? char.id : null,
+      personaId: state.settings.activePersonaId || null,
       model: state.settings.model,
       customSystemPrompt: null, // null = kế thừa System Prompt từ nhân vật
+      lastUsageTotalTokens: 0,
+      lastUsageNodeCount: 0,
+      summaryDismissedAt: 0,
       nodes: {},
       currentLeafId: null,
       createdAt: now,
@@ -377,6 +468,7 @@
 
   function renderAll() {
     renderHeader();
+    renderChatStatsBar();
     renderMessages();
     renderDrawerContent();
   }
@@ -389,6 +481,56 @@
     const modelShort = getEffectiveModel(conv).replace(/^models\//, "");
     const hasCustomPrompt = conv && typeof conv.customSystemPrompt === "string";
     $("#header-meta").textContent = hasCustomPrompt ? `${modelShort} · Prompt riêng` : modelShort;
+  }
+
+  function renderChatStatsBar(convArg = null) {
+    const bar = $("#chat-stats-bar");
+    if (!bar) return;
+    const conv = convArg || getActiveChat();
+    const { tokens, userCount, isRealTokens } = computeChatStats(conv);
+    const threshold = Config.SUMMARY_TOKEN_THRESHOLD || 400000;
+    const overThreshold = tokens >= threshold;
+
+    const tokenEl = $("#stats-token-count");
+    const userEl = $("#stats-user-count");
+    const personaBadge = $("#stats-persona-badge");
+    const sumBtn = $("#btn-stats-summarize");
+
+    if (tokenEl) {
+      tokenEl.textContent = formatCompactTokens(tokens);
+      tokenEl.title = `${tokens.toLocaleString("vi-VN")} tokens${isRealTokens ? " (từ API)" : " (ước lượng)"}`;
+    }
+    if (userEl) {
+      userEl.textContent = String(userCount);
+    }
+
+    const activePersona = getActivePersona(conv);
+    if (personaBadge) {
+      if (activePersona && activePersona.name) {
+        personaBadge.textContent = `OC: ${activePersona.name}`;
+        personaBadge.classList.remove("hidden");
+      } else {
+        personaBadge.classList.add("hidden");
+      }
+    }
+
+    bar.classList.toggle("is-warn", overThreshold);
+    if (sumBtn) {
+      sumBtn.classList.toggle("hidden", !overThreshold);
+    }
+  }
+
+  function maybePromptSummary(conv) {
+    if (!conv || state.isSummarizing || state.isStreaming) return;
+    const threshold = Config.SUMMARY_TOKEN_THRESHOLD || 400000;
+    const { tokens } = computeChatStats(conv);
+    if (tokens < threshold) return;
+
+    const dismissedAt = Number(conv.summaryDismissedAt) || 0;
+    // Chỉ nhắc lại khi token tăng thêm ít nhất 100k so với lần user bấm "Để sau"
+    if (dismissedAt > 0 && tokens < dismissedAt + 100000) return;
+
+    openSummarizeSheet(tokens);
   }
 
   function updateComposerHint() {
@@ -769,17 +911,103 @@
 
   function renderDrawerContent() {
     const isChatsTab = state.drawerTab === "chats";
+    const isPersonasTab = state.drawerTab === "personas";
+    const isCharsTab = state.drawerTab === "characters";
+
     $("#tab-chats").classList.toggle("is-active", isChatsTab);
     $("#tab-chats").setAttribute("aria-selected", String(isChatsTab));
-    $("#tab-characters").classList.toggle("is-active", !isChatsTab);
-    $("#tab-characters").setAttribute("aria-selected", String(!isChatsTab));
+    const tabPersonas = $("#tab-personas");
+    if (tabPersonas) {
+      tabPersonas.classList.toggle("is-active", isPersonasTab);
+      tabPersonas.setAttribute("aria-selected", String(isPersonasTab));
+    }
+    $("#tab-characters").classList.toggle("is-active", isCharsTab);
+    $("#tab-characters").setAttribute("aria-selected", String(isCharsTab));
 
     $("#drawer-search-wrap").classList.toggle("hidden", !isChatsTab);
     $("#drawer-chats-panel").classList.toggle("hidden", !isChatsTab);
-    $("#drawer-characters-panel").classList.toggle("hidden", isChatsTab);
+    const personasPanel = $("#drawer-personas-panel");
+    if (personasPanel) personasPanel.classList.toggle("hidden", !isPersonasTab);
+    $("#drawer-characters-panel").classList.toggle("hidden", !isCharsTab);
 
     if (isChatsTab) renderChatsList();
+    else if (isPersonasTab) renderPersonasTab();
     else renderCharactersTab();
+  }
+
+  function renderPersonasTab() {
+    const panel = $("#drawer-personas-panel");
+    if (!panel) return;
+    panel.innerHTML = "";
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn btn-secondary btn-block";
+    addBtn.style.marginBottom = "12px";
+    addBtn.textContent = "+ Tạo Persona / OC mới";
+    addBtn.addEventListener("click", () => {
+      closeDrawer();
+      openPersonaEditor(null);
+    });
+    panel.appendChild(addBtn);
+
+    if (!state.personas.length) {
+      const empty = document.createElement("div");
+      empty.className = "drawer-empty";
+      empty.textContent = "Chưa có Persona / OC nào. Nhấn nút trên để tạo hồ sơ của bạn (tên, ngoại hình, năng lực hoặc dán văn bản tự do).";
+      panel.appendChild(empty);
+      return;
+    }
+
+    const activeConv = getActiveChat();
+    const activePersonaId = getActivePersona(activeConv)?.id || null;
+
+    for (const p of state.personas) {
+      const isSelected = p.id === activePersonaId;
+      const card = document.createElement("div");
+      card.className = `char-card ${isSelected ? "is-selected" : ""}`;
+
+      const avatar = document.createElement("div");
+      avatar.className = "avatar";
+      avatar.style.backgroundColor = isSelected ? "rgba(45, 212, 191, 0.22)" : "#1f262e";
+      avatar.textContent = "🧑";
+
+      const previewDesc =
+        p.mode === "raw"
+          ? String(p.rawText || "").slice(0, 90)
+          : [p.appearance, p.abilities, p.bio].filter(Boolean).join(" · ").slice(0, 90);
+
+      const info = document.createElement("div");
+      info.className = "char-card-info";
+      info.innerHTML = `
+        <div class="char-card-name">${UI.escapeHtml(p.name || "Persona")}${isSelected ? '<span class="persona-active-pill">Đang dùng</span>' : ""}</div>
+        <div class="char-card-desc">${UI.escapeHtml(previewDesc || "Chưa có mô tả")}</div>
+      `;
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "icon-btn icon-btn-sm";
+      editBtn.setAttribute("aria-label", `Sửa Persona ${p.name}`);
+      editBtn.innerHTML = `
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+        </svg>
+      `;
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeDrawer();
+        openPersonaEditor(p);
+      });
+
+      card.addEventListener("click", async () => {
+        await toggleActivePersona(p.id);
+      });
+
+      card.appendChild(avatar);
+      card.appendChild(info);
+      card.appendChild(editBtn);
+      panel.appendChild(card);
+    }
   }
 
   function renderChatsList() {
@@ -1164,6 +1392,165 @@
   }
 
   // --------------------------------------------------------------------------
+  // 4b. CRUD PERSONA / OC (Nhập theo mẫu hoặc Dán văn bản tự do)
+  // --------------------------------------------------------------------------
+
+  function setPersonaEditorMode(mode) {
+    const isRaw = mode === "raw";
+    state.personaMode = isRaw ? "raw" : "form";
+    const btnForm = $("#persona-mode-form");
+    const btnRaw = $("#persona-mode-raw");
+    if (btnForm) {
+      btnForm.classList.toggle("is-active", !isRaw);
+      btnForm.setAttribute("aria-selected", String(!isRaw));
+    }
+    if (btnRaw) {
+      btnRaw.classList.toggle("is-active", isRaw);
+      btnRaw.setAttribute("aria-selected", String(isRaw));
+    }
+    const structured = $("#persona-fields-structured");
+    const rawWrap = $("#persona-fields-raw");
+    if (structured) structured.classList.toggle("hidden", isRaw);
+    if (rawWrap) rawWrap.classList.toggle("hidden", !isRaw);
+  }
+
+  function openPersonaEditor(persona) {
+    const isEdit = Boolean(persona);
+    $("#sheet-persona-title").textContent = isEdit ? "Chỉnh sửa Persona / OC" : "Tạo Persona / OC mới";
+    $("#persona-edit-id").value = isEdit ? persona.id : "";
+    $("#persona-name-input").value = isEdit ? persona.name || "" : "";
+    $("#persona-appearance-input").value = isEdit ? persona.appearance || "" : "";
+    $("#persona-abilities-input").value = isEdit ? persona.abilities || "" : "";
+    $("#persona-bio-input").value = isEdit ? persona.bio || "" : "";
+    $("#persona-raw-input").value = isEdit ? persona.rawText || "" : "";
+
+    setPersonaEditorMode(isEdit && persona.mode === "raw" ? "raw" : "form");
+
+    const toggle = $("#toggle-persona-activate");
+    const activeConv = getActiveChat();
+    const shouldOn = !isEdit || getActivePersona(activeConv)?.id === persona.id;
+    if (toggle) {
+      toggle.classList.toggle("is-on", shouldOn);
+      toggle.setAttribute("aria-checked", String(shouldOn));
+    }
+
+    $("#btn-persona-delete").classList.toggle("hidden", !isEdit);
+    UI.openSheet("sheet-persona");
+  }
+
+  async function toggleActivePersona(personaId) {
+    const conv = getActiveChat();
+    const currentId = getActivePersona(conv)?.id || null;
+    const nextId = currentId === personaId ? null : personaId;
+
+    state.settings.activePersonaId = nextId;
+    Storage.saveSettings(state.settings);
+    if (conv) {
+      conv.personaId = nextId;
+      await persistConversation(conv);
+    }
+
+    renderChatStatsBar(conv);
+    renderDrawerContent();
+    if (nextId) {
+      const p = getPersonaById(nextId);
+      UI.toast(`Đã bật Persona: ${p?.name || "OC"}`, "success", 1800);
+    } else {
+      UI.toast("Đã tắt Persona cho đoạn chat này.", "info", 1800);
+    }
+  }
+
+  async function handleSavePersona() {
+    const editId = $("#persona-edit-id").value;
+    const name = $("#persona-name-input").value.trim();
+    const appearance = $("#persona-appearance-input").value.trim();
+    const abilities = $("#persona-abilities-input").value.trim();
+    const bio = $("#persona-bio-input").value.trim();
+    const rawText = $("#persona-raw-input").value.trim();
+    const activateNow = $("#toggle-persona-activate")?.classList.contains("is-on");
+
+    if (!name && !rawText) {
+      UI.toast("Hãy nhập tên Persona/OC hoặc dán đoạn mô tả.", "error");
+      $("#persona-name-input").focus();
+      return;
+    }
+
+    const existing = editId ? state.personas.find((p) => p.id === editId) : null;
+    const personaObj = {
+      id: editId || UI.uid("persona"),
+      name: name || "Persona chưa đặt tên",
+      mode: state.personaMode === "raw" ? "raw" : "form",
+      appearance,
+      abilities,
+      bio,
+      rawText,
+      createdAt: existing ? existing.createdAt || Date.now() : Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    await Storage.savePersona(personaObj);
+
+    if (existing) {
+      const idx = state.personas.findIndex((p) => p.id === editId);
+      if (idx >= 0) state.personas[idx] = personaObj;
+    } else {
+      state.personas.push(personaObj);
+    }
+
+    const conv = getActiveChat();
+    if (activateNow) {
+      state.settings.activePersonaId = personaObj.id;
+      Storage.saveSettings(state.settings);
+      if (conv) {
+        conv.personaId = personaObj.id;
+        await persistConversation(conv);
+      }
+    } else if (conv && conv.personaId === personaObj.id) {
+      conv.personaId = null;
+      await persistConversation(conv);
+      if (state.settings.activePersonaId === personaObj.id) {
+        state.settings.activePersonaId = null;
+        Storage.saveSettings(state.settings);
+      }
+    }
+
+    UI.closeSheet("sheet-persona");
+    renderAll();
+    UI.toast(existing ? "Đã cập nhật Persona / OC." : "Đã tạo Persona / OC mới!", "success");
+  }
+
+  async function handleDeletePersona() {
+    const editId = $("#persona-edit-id").value;
+    if (!editId) return;
+    const p = state.personas.find((x) => x.id === editId);
+    const confirmed = await UI.showDialog({
+      title: `Xóa Persona "${p?.name || "OC"}"?`,
+      description: "Persona này sẽ bị xóa khỏi thiết bị và gỡ khỏi các đoạn chat đang dùng.",
+      confirmText: "Xóa",
+      cancelText: "Hủy",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    await Storage.deletePersona(editId);
+    state.personas = state.personas.filter((x) => x.id !== editId);
+    if (state.settings.activePersonaId === editId) {
+      state.settings.activePersonaId = null;
+      Storage.saveSettings(state.settings);
+    }
+    for (const c of state.conversations) {
+      if (c.personaId === editId) {
+        c.personaId = null;
+        await Storage.saveConversation(c);
+      }
+    }
+
+    UI.closeSheet("sheet-persona");
+    renderAll();
+    UI.toast("Đã xóa Persona / OC.");
+  }
+
+  // --------------------------------------------------------------------------
   // 5. GỬI TIN NHẮN, STREAMING, DỪNG TẠO, EDIT & REGENERATE
   // --------------------------------------------------------------------------
 
@@ -1258,9 +1645,12 @@
 
     updateComposerButtons();
     renderHeader();
+    renderChatStatsBar(conv);
     renderMessages();
     scrollToBottom(true);
 
+    let usageMeta = null;
+    let rateHeaders = null;
     let pendingPatch = false;
     const schedulePatch = () => {
       if (pendingPatch) return;
@@ -1285,10 +1675,11 @@
         maxOutputTokens: state.settings.maxOutputTokens,
         thinkingLevel: state.settings.thinkingLevel,
         signal: state.abortController.signal,
-        onChunk: ({ fullText, fullThought, finishReason }) => {
+        onChunk: ({ fullText, fullThought, finishReason, usageMetadata }) => {
           aiNode.text = fullText;
           aiNode.thought = fullThought;
           if (finishReason) aiNode.finishReason = finishReason;
+          if (usageMetadata) usageMeta = usageMetadata;
           schedulePatch();
         },
       });
@@ -1296,11 +1687,15 @@
       aiNode.text = result.text;
       aiNode.thought = result.thought;
       aiNode.finishReason = result.finishReason || aiNode.finishReason;
+      if (result.usageMetadata) usageMeta = result.usageMetadata;
+      if (result.rateLimitHeaders) rateHeaders = result.rateLimitHeaders;
 
       if (!aiNode.text.trim()) {
         aiNode.error = "AI không trả về nội dung văn bản nào. Bạn có thể bấm Thử lại.";
       }
     } catch (err) {
+      if (err.usageMetadata) usageMeta = err.usageMetadata;
+      if (err.rateLimitHeaders) rateHeaders = err.rateLimitHeaders;
       if (err.code === "ABORTED") {
         // Người dùng bấm nút "Dừng tạo"
         aiNode.stopped = true;
@@ -1315,6 +1710,24 @@
       }
     } finally {
       aiNode.thinkingSeconds = getStreamingElapsedSeconds();
+      if (usageMeta && usageMeta.totalTokenCount > 0) {
+        aiNode.tokenCount = usageMeta.candidatesTokenCount || 0;
+        conv.lastUsageTotalTokens = usageMeta.totalTokenCount;
+        conv.lastUsageNodeCount = getActivePath(conv).length;
+      }
+
+      // Ghi nhận vào bộ đếm Quota (dùng totalTokenCount thật nếu có, nếu không thì ước lượng)
+      const recordedTokens =
+        usageMeta && usageMeta.totalTokenCount > 0
+          ? usageMeta.totalTokenCount
+          : API.estimateTokens(systemPrompt) +
+            historyMessages.reduce((s, m) => s + API.estimateTokens(m.text || ""), 0) +
+            API.estimateTokens(aiNode.text || "");
+      Storage.recordQuotaUsage({
+        totalTokens: recordedTokens,
+        rateLimitHeaders: rateHeaders,
+      });
+
       if (state.thinkingTimerId) {
         clearInterval(state.thinkingTimerId);
         state.thinkingTimerId = null;
@@ -1331,9 +1744,11 @@
 
       await persistConversation(conv);
       updateComposerButtons();
+      renderChatStatsBar(conv);
       renderMessages();
       renderDrawerContent();
       if (state.autoScroll) scrollToBottom(false);
+      maybePromptSummary(conv);
     }
   }
 
@@ -1402,7 +1817,146 @@
 
     conv.currentLeafId = findNewestLeaf(conv, target.id);
     await persistConversation(conv);
+    renderChatStatsBar(conv);
     renderMessages();
+  }
+
+  // --------------------------------------------------------------------------
+  // 5b. ĐỀ XUẤT TÓM TẮT HỘI THOẠI (400K-500K+ TOKENS) -> PHIÊN CHAT MỚI
+  // --------------------------------------------------------------------------
+
+  function openSummarizeSheet(knownTokens = 0) {
+    const conv = getActiveChat();
+    if (!conv) return;
+    const tokens = knownTokens || computeChatStats(conv).tokens;
+    const tokenLabel = $("#summary-modal-tokens");
+    if (tokenLabel) {
+      tokenLabel.textContent = `${formatCompactTokens(tokens)} (${tokens.toLocaleString("vi-VN")} tokens)`;
+    }
+    const alert = $("#summary-modal-alert");
+    if (alert) alert.classList.add("hidden");
+    UI.openSheet("sheet-summarize");
+  }
+
+  async function handleDismissSummary() {
+    const conv = getActiveChat();
+    if (conv) {
+      const { tokens } = computeChatStats(conv);
+      conv.summaryDismissedAt = tokens;
+      await persistConversation(conv);
+    }
+    UI.closeSheet("sheet-summarize");
+  }
+
+  async function handleSummarizeAndNewChat() {
+    if (state.isSummarizing || state.isStreaming) return;
+    const conv = getActiveChat();
+    if (!conv) return;
+
+    const historyMessages = getActivePath(conv).filter((n) => !n.error && (n.text || "").trim());
+    if (!historyMessages.length) {
+      UI.toast("Cuộc trò chuyện chưa có nội dung để tóm tắt.", "error");
+      return;
+    }
+
+    const btn = $("#btn-summary-confirm");
+    const laterBtn = $("#btn-summary-later");
+    const spinner = $("#summary-spinner");
+    const label = $("#summary-confirm-label");
+    const alert = $("#summary-modal-alert");
+    const alertText = $("#summary-modal-alert-text");
+
+    state.isSummarizing = true;
+    btn.disabled = true;
+    laterBtn.disabled = true;
+    spinner.classList.remove("hidden");
+    label.textContent = "Đang tóm tắt...";
+    alert.classList.add("hidden");
+
+    const summarizeInstruction =
+      "Hãy tóm tắt đầy đủ, chính xác và có cấu trúc toàn bộ cuộc trò chuyện trên để chuyển sang một phiên trò chuyện mới mà không mất ngữ cảnh. " +
+      "Giữ lại: (1) Bối cảnh & thế giới quan / chủ đề chính, (2) Thông tin các nhân vật & Persona/OC (tên, tính cách, ngoại hình, năng lực, quan hệ, trạng thái hiện tại), " +
+      "(3) Diễn biến / quyết định quan trọng theo trình tự thời gian, (4) Các chi tiết chưa giải quyết & mạch tiếp nối gần nhất, (5) Giọng điệu / phong cách viết đang dùng. " +
+      "Trả lời bằng ngôn ngữ của cuộc trò chuyện (mặc định tiếng Việt). Không bịa thêm chi tiết không có trong lịch sử.";
+
+    try {
+      const model = getEffectiveModel(conv);
+      const result = await API.streamGenerateContent({
+        apiKey: state.apiKey,
+        model,
+        messages: [...historyMessages, { role: "user", text: summarizeInstruction }],
+        systemPrompt: getEffectiveSystemPrompt(conv),
+        temperature: 0.4,
+        topP: 0.9,
+        topK: 40,
+        maxOutputTokens: Math.min(16384, state.settings.maxOutputTokens || 16384),
+        thinkingLevel: "LOW",
+      });
+
+      const summaryText = (result.text || "").trim();
+      if (!summaryText) {
+        throw new Error("AI không trả về bản tóm tắt nào.");
+      }
+
+      if (result.usageMetadata?.totalTokenCount || result.rateLimitHeaders) {
+        Storage.recordQuotaUsage({
+          totalTokens: result.usageMetadata?.totalTokenCount || API.estimateTokens(summaryText),
+          rateLimitHeaders: result.rateLimitHeaders || null,
+        });
+      }
+
+      // Tạo phiên trò chuyện mới giữ nguyên nhân vật, Persona/OC, model & system prompt
+      const newConv = createConversationObject(conv.characterId);
+      const baseTitle = (conv.title || "Hội thoại").replace(/^Tóm tắt:\s*/i, "");
+      newConv.title = `Tóm tắt: ${baseTitle}`.slice(0, 60);
+      newConv.personaId = conv.personaId || state.settings.activePersonaId || null;
+      newConv.model = model;
+      newConv.customSystemPrompt =
+        typeof conv.customSystemPrompt === "string" ? conv.customSystemPrompt : null;
+
+      const now = Date.now();
+      const handoffUserNode = {
+        id: UI.uid("msg"),
+        parentId: null,
+        role: "user",
+        text: `[Tóm tắt bối cảnh từ phiên trò chuyện trước: "${conv.title || "Cuộc trò chuyện"}"]\n\n${summaryText}\n\nHãy ghi nhớ toàn bộ bối cảnh này và sẵn sàng tiếp tục cùng tôi.`,
+        createdAt: now,
+      };
+      const handoffModelNode = {
+        id: UI.uid("msg"),
+        parentId: handoffUserNode.id,
+        role: "model",
+        text: "Tôi đã ghi nhớ đầy đủ bản tóm tắt bối cảnh từ cuộc trò chuyện trước. Chúng ta có thể tiếp tục ngay từ mạch diễn biến gần nhất!",
+        thought: "",
+        model,
+        finishReason: "STOP",
+        stopped: false,
+        error: null,
+        errorCode: null,
+        createdAt: now + 1,
+      };
+      newConv.nodes[handoffUserNode.id] = handoffUserNode;
+      newConv.nodes[handoffModelNode.id] = handoffModelNode;
+      newConv.currentLeafId = handoffModelNode.id;
+
+      await persistConversation(newConv);
+      state.activeChatId = newConv.id;
+      Storage.saveActiveChatId(newConv.id);
+
+      UI.closeSheet("sheet-summarize");
+      renderAll();
+      scrollToBottom(false);
+      UI.toast("Đã tóm tắt và chuyển sang đoạn chat mới!", "success", 3200);
+    } catch (err) {
+      alertText.textContent = err.message || "Không thể tóm tắt cuộc trò chuyện.";
+      alert.classList.remove("hidden");
+    } finally {
+      state.isSummarizing = false;
+      btn.disabled = false;
+      laterBtn.disabled = false;
+      spinner.classList.add("hidden");
+      label.textContent = "Tóm tắt & Mở chat mới";
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -1440,19 +1994,102 @@
     $("#setting-model-count").textContent = `${models.length} model`;
   }
 
+  /** Hiển thị thanh đo hạn mức Quota (TPM / RPM / RPD / 7 ngày) */
+  function renderQuotaSection() {
+    const q = Storage.getQuotaState();
+    const now = Date.now();
+    const minuteCutoff = now - 60000;
+    const recent = (q.minuteEvents || []).filter((ev) => ev && Number(ev.ts) >= minuteCutoff);
+    const tpmUsed = recent.reduce((sum, ev) => sum + (Number(ev.tokens) || 0), 0);
+    const rpmUsed = recent.length;
+    const rpdUsed = q.dailyRequests || 0;
+    const weeklyUsed = q.weeklyTokens || 0;
+
+    const badge = $("#quota-source-badge");
+    if (badge) {
+      if (q.autoDetected) {
+        badge.textContent = `Tự động (${q.lastAutoSource || "API"})`;
+        badge.classList.add("is-auto");
+      } else {
+        badge.textContent = "API không trả trần · Tự nhập";
+        badge.classList.remove("is-auto");
+      }
+    }
+
+    const countdownEl = $("#quota-reset-countdown");
+    if (countdownEl) {
+      const remainMs = Math.max(0, (q.cycleResetAt || now) - now);
+      const days = Math.floor(remainMs / 86400000);
+      const hours = Math.floor((remainMs % 86400000) / 3600000);
+      const resetDateStr = new Date(q.cycleResetAt || now).toLocaleDateString("vi-VN");
+      countdownEl.textContent = `Tự động đặt lại sau ${days} ngày ${hours} giờ (${resetDateStr}).`;
+    }
+
+    const setMeter = (textId, barId, used, limit, isCompact) => {
+      const textEl = $(textId);
+      const barEl = $(barId);
+      const usedStr = isCompact ? formatCompactTokens(used) : used.toLocaleString("vi-VN");
+      if (limit > 0) {
+        const limitStr = isCompact ? formatCompactTokens(limit) : limit.toLocaleString("vi-VN");
+        const pct = Math.min(100, Math.round((used / limit) * 100));
+        if (textEl) textEl.textContent = `${usedStr} / ${limitStr} (${pct}%)`;
+        if (barEl) {
+          barEl.style.width = `${pct}%`;
+          barEl.classList.toggle("is-warn", pct >= 70 && pct < 90);
+          barEl.classList.toggle("is-danger", pct >= 90);
+        }
+      } else {
+        if (textEl) textEl.textContent = `${usedStr} / Chưa đặt`;
+        if (barEl) {
+          barEl.style.width = "0%";
+          barEl.classList.remove("is-warn", "is-danger");
+        }
+      }
+    };
+
+    setMeter("#quota-tpm-text", "#quota-tpm-bar", tpmUsed, q.limits.tpmLimit, true);
+    setMeter("#quota-rpm-text", "#quota-rpm-bar", rpmUsed, q.limits.rpmLimit, false);
+    setMeter("#quota-rpd-text", "#quota-rpd-bar", rpdUsed, q.limits.rpdLimit, false);
+    setMeter("#quota-weekly-text", "#quota-weekly-bar", weeklyUsed, q.limits.weeklyTokenLimit, true);
+
+    const setInput = (id, val) => {
+      const el = $(id);
+      if (el) el.value = val > 0 ? String(val) : "";
+    };
+    setInput("#quota-limit-tpm", q.limits.tpmLimit);
+    setInput("#quota-limit-rpm", q.limits.rpmLimit);
+    setInput("#quota-limit-rpd", q.limits.rpdLimit);
+    setInput("#quota-limit-weekly", q.limits.weeklyTokenLimit);
+  }
+
+  async function handleResetQuota() {
+    const ok = await UI.showDialog({
+      title: "Đặt lại bộ đếm Quota?",
+      description: "Bộ đếm đã dùng (TPM/RPM/RPD/7 ngày) sẽ về 0 và bắt đầu chu kỳ 7 ngày mới. Trần giới hạn vẫn được giữ nguyên.",
+      confirmText: "Đặt lại",
+      cancelText: "Hủy",
+    });
+    if (!ok) return;
+    Storage.resetQuotaUsage();
+    renderQuotaSection();
+    UI.toast("Đã đặt lại bộ đếm Quota!", "success");
+  }
+
   function openSettingsSheet() {
     closeDrawer();
     const conv = getActiveChat();
     const char = getCharacterById(conv?.characterId);
 
-    // System prompt của cuộc trò chuyện này
+    // System prompt gốc của cuộc trò chuyện này (không lẫn phần Persona/OC tự động ghép)
     const chatPromptEl = $("#setting-chat-system-prompt");
     const hintEl = $("#setting-chat-prompt-hint");
-    chatPromptEl.value = getEffectiveSystemPrompt(conv);
+    chatPromptEl.value = getBaseSystemPrompt(conv);
+    const activePersona = getActivePersona(conv);
+    const personaSuffix = activePersona ? ` (tự ghép thêm Persona "${activePersona.name}")` : "";
     hintEl.textContent =
       conv && typeof conv.customSystemPrompt === "string"
-        ? "Đang dùng System Prompt tùy chỉnh riêng cho đoạn chat này."
-        : `Đang kế thừa từ nhân vật "${char ? char.name : "Mặc định"}".`;
+        ? `Đang dùng System Prompt tùy chỉnh riêng cho đoạn chat này${personaSuffix}.`
+        : `Đang kế thừa từ nhân vật "${char ? char.name : "Mặc định"}"${personaSuffix}.`;
 
     // Model & tham số
     populateModelSelect();
@@ -1490,6 +2127,8 @@
     const enterSwitch = $("#toggle-enter-send");
     enterSwitch.classList.toggle("is-on", Boolean(state.settings.enterToSend));
     enterSwitch.setAttribute("aria-checked", String(Boolean(state.settings.enterToSend)));
+
+    renderQuotaSection();
 
     $("#settings-key-mask").textContent = UI.maskKey(state.apiKey);
 
@@ -1555,6 +2194,15 @@
     };
     Storage.saveSettings(state.settings);
 
+    // Lưu trần hạn mức Quota do người dùng tự nhập
+    const qState = Storage.getQuotaState();
+    const parseLimit = (sel) => Math.max(0, parseInt($(sel)?.value, 10) || 0);
+    qState.limits.tpmLimit = parseLimit("#quota-limit-tpm");
+    qState.limits.rpmLimit = parseLimit("#quota-limit-rpm");
+    qState.limits.rpdLimit = parseLimit("#quota-limit-rpd");
+    qState.limits.weeklyTokenLimit = parseLimit("#quota-limit-weekly");
+    Storage.saveQuotaState(qState);
+
     // Cập nhật model & custom system prompt riêng cho cuộc trò chuyện đang mở
     const conv = getActiveChat();
     if (conv) {
@@ -1567,6 +2215,7 @@
 
     updateComposerHint();
     renderHeader();
+    renderChatStatsBar(conv);
     UI.closeSheet("sheet-settings");
     UI.toast("Đã lưu cài đặt AI!", "success");
   }
@@ -1581,7 +2230,7 @@
       (sum, c) => sum + Object.keys(c.nodes || {}).length,
       0
     );
-    $("#data-stats").textContent = `Hiện có ${state.conversations.length} hội thoại (${totalMsgs} tin nhắn) và ${state.characters.length} nhân vật lưu cục bộ trên máy.`;
+    $("#data-stats").textContent = `Hiện có ${state.conversations.length} hội thoại (${totalMsgs} tin nhắn), ${state.personas.length} Persona/OC và ${state.characters.length} nhân vật lưu cục bộ trên máy.`;
     UI.openSheet("sheet-data");
   }
 
@@ -1600,7 +2249,8 @@
     const payload = Storage.buildBackupPayload(
       state.conversations,
       state.characters,
-      state.settings
+      state.settings,
+      state.personas
     );
     const stamp = new Date().toISOString().slice(0, 10);
     UI.downloadFile(`gemini-chat-backup-${stamp}.json`, payload, "application/json;charset=utf-8");
@@ -1611,9 +2261,19 @@
     if (!file) return;
     try {
       const text = await file.text();
-      const imported = Storage.parseBackupPayload(text, file.name);
+      const imported = Storage.parseBackupPayload(text, file.name, state.characters);
 
-      // Gộp nhân vật (ghi đè nếu trùng ID)
+      // Gộp Persona / OC (từ bản sao lưu của app)
+      let personaCount = 0;
+      for (const p of imported.personas || []) {
+        await Storage.savePersona(p);
+        const idx = state.personas.findIndex((x) => x.id === p.id);
+        if (idx >= 0) state.personas[idx] = p;
+        else state.personas.push(p);
+        personaCount++;
+      }
+
+      // Gộp nhân vật (Google AI Studio luôn tạo mới RP1, RP2, ... không đè lên char cũ)
       let charCount = 0;
       for (const ch of imported.characters) {
         await Storage.saveCharacter(ch);
@@ -1655,6 +2315,11 @@
             state.settings.thinkingLevel = lvl;
           }
         }
+        if (typeof s.activePersonaId === "string" || s.activePersonaId === null) {
+          if (s.activePersonaId === null || state.personas.some((p) => p.id === s.activePersonaId)) {
+            state.settings.activePersonaId = s.activePersonaId;
+          }
+        }
         if (typeof s.defaultSystemPrompt === "string") {
           state.settings.defaultSystemPrompt = s.defaultSystemPrompt;
         }
@@ -1684,14 +2349,21 @@
       if (imported.format === "google-ai-studio") {
         scrollToBottom(false);
         UI.closeSheet("sheet-data");
+        const createdCharName = imported.characters[0]?.name || "RP";
+        const msgCount = Object.keys(imported.conversations[0]?.nodes || {}).length;
         UI.toast(
-          `Đã nhập hội thoại Google AI Studio (${Object.keys(imported.conversations[0]?.nodes || {}).length} tin nhắn)!`,
+          `Đã nhập vào nhân vật mới "${createdCharName}" (${msgCount} tin nhắn)!`,
+          "success",
+          3600
+        );
+        maybePromptSummary(getActiveChat());
+      } else {
+        UI.closeSheet("sheet-data");
+        UI.toast(
+          `Đã nhập ${chatCount} hội thoại, ${personaCount} persona và ${charCount} nhân vật!`,
           "success",
           3200
         );
-      } else {
-        UI.closeSheet("sheet-data");
-        UI.toast(`Đã nhập ${chatCount} hội thoại và ${charCount} nhân vật!`, "success", 3200);
       }
     } catch (err) {
       UI.toast(err.message || "Không thể nhập tệp JSON.", "error", 3600);
@@ -1996,6 +2668,7 @@
       $("#setting-chat-system-prompt").value = char?.systemPrompt || state.settings.defaultSystemPrompt || "";
       $("#setting-chat-prompt-hint").textContent = "Đã điền lại prompt gốc — bấm Lưu cài đặt để áp dụng.";
     });
+    $("#btn-reset-quota")?.addEventListener("click", handleResetQuota);
     $("#btn-save-settings").addEventListener("click", handleSaveSettings);
     $("#btn-change-key").addEventListener("click", () => {
       UI.closeSheet("sheet-settings");
@@ -2004,6 +2677,24 @@
       UI.openSheet("sheet-change-key");
     });
     $("#btn-settings-logout").addEventListener("click", handleLogout);
+    $("#btn-settings-reload")?.addEventListener("click", () => {
+      window.location.reload();
+    });
+
+    // --- Persona / OC sheet ---
+    $("#persona-mode-form")?.addEventListener("click", () => setPersonaEditorMode("form"));
+    $("#persona-mode-raw")?.addEventListener("click", () => setPersonaEditorMode("raw"));
+    $("#toggle-persona-activate")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const isOn = btn.classList.toggle("is-on");
+      btn.setAttribute("aria-checked", String(isOn));
+    });
+    $("#btn-persona-save")?.addEventListener("click", handleSavePersona);
+    $("#btn-persona-delete")?.addEventListener("click", handleDeletePersona);
+
+    // --- Summarize sheet (400k-500k+ tokens) ---
+    $("#btn-summary-later")?.addEventListener("click", handleDismissSummary);
+    $("#btn-summary-confirm")?.addEventListener("click", handleSummarizeAndNewChat);
 
     // --- Change Key sheet ---
     $("#change-key-toggle").addEventListener("click", () => {
@@ -2051,8 +2742,10 @@
     if (cachedModels.length) {
       Storage.saveCachedModels(cachedModels);
     }
+    state.personas = await Storage.loadPersonas();
     state.characters = await Storage.loadCharacters();
     state.conversations = await Storage.loadConversations();
+    Storage.getQuotaState(); // Tự kiểm tra chu kỳ reset 7 ngày ngay khi mở app
 
     // Kiểm tra API Key đã lưu trong localStorage
     const savedKey = Storage.getApiKey();
