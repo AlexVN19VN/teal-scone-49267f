@@ -766,6 +766,21 @@
       `;
     }
 
+    // Xóa tin nhắn AI này kèm tin nhắn user đi kèm
+    if (node.role === "model") {
+      html += `
+        <button type="button" class="msg-action-btn msg-action-danger" data-action="delete-msg" data-msg-id="${UI.escapeHtml(node.id)}" aria-label="Xóa đoạn AI này và tin nhắn người dùng đi kèm">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6"/>
+            <path d="M14 11v6"/>
+          </svg>
+          <span>Xóa</span>
+        </button>
+      `;
+    }
+
     html += `</div>`;
     return html;
   }
@@ -1505,9 +1520,11 @@
         conv.personaId = personaObj.id;
         await persistConversation(conv);
       }
-    } else if (conv && conv.personaId === personaObj.id) {
-      conv.personaId = null;
-      await persistConversation(conv);
+    } else if (getActivePersona(conv)?.id === personaObj.id) {
+      if (conv && conv.personaId === personaObj.id) {
+        conv.personaId = null;
+        await persistConversation(conv);
+      }
       if (state.settings.activePersonaId === personaObj.id) {
         state.settings.activePersonaId = null;
         Storage.saveSettings(state.settings);
@@ -1819,6 +1836,94 @@
     await persistConversation(conv);
     renderChatStatsBar(conv);
     renderMessages();
+  }
+
+  /** Thu thập tất cả ID node thuộc cây con tính từ rootId */
+  function collectSubtreeIds(conv, rootId) {
+    const ids = new Set();
+    if (!conv?.nodes?.[rootId]) return ids;
+    const queue = [rootId];
+    while (queue.length) {
+      const curr = queue.shift();
+      if (ids.has(curr)) continue;
+      ids.add(curr);
+      for (const n of Object.values(conv.nodes)) {
+        if (n.parentId === curr && !ids.has(n.id)) {
+          queue.push(n.id);
+        }
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Xóa tin nhắn AI được chọn kèm tin nhắn user đi kèm (tin nhắn user ngay trước nó).
+   * - Nếu là lượt cuối: xóa cả đoạn AI đó và tin nhắn cuối cùng của user, lùi về lượt trước.
+   * - Nếu ở giữa hội thoại: xóa cặp (user + AI) đó và nối các tin nhắn sau lên node trước đó.
+   */
+  async function deleteMessageTurn(msgId) {
+    if (state.isStreaming) {
+      UI.toast("Hãy dừng phản hồi hiện tại trước khi xóa.");
+      return;
+    }
+
+    const conv = getActiveChat();
+    const aiNode = conv?.nodes?.[msgId];
+    if (!conv || !aiNode || aiNode.role !== "model") return;
+
+    const parentNode = aiNode.parentId ? conv.nodes[aiNode.parentId] : null;
+    const targetUserNode = parentNode && parentNode.role === "user" ? parentNode : null;
+
+    const confirmed = await UI.showDialog({
+      title: "Xóa đoạn tin nhắn này?",
+      description: targetUserNode
+        ? "Đoạn tin nhắn của AI này và tin nhắn người dùng đi kèm sẽ bị xóa khỏi cuộc trò chuyện."
+        : "Đoạn tin nhắn của AI này sẽ bị xóa khỏi cuộc trò chuyện.",
+      confirmText: "Xóa",
+      cancelText: "Hủy",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    const anchorParentId = targetUserNode
+      ? targetUserNode.parentId || null
+      : aiNode.parentId || null;
+
+    // Nối các node con trực tiếp của aiNode (nếu có) lên anchorParentId trước khi xóa
+    const aiChildren = Object.values(conv.nodes).filter((n) => n.parentId === aiNode.id);
+    for (const child of aiChildren) {
+      child.parentId = anchorParentId;
+    }
+
+    // Xóa targetUserNode + aiNode (+ các nhánh AI tạo lại dưới cùng targetUserNode nếu có)
+    const idsToDelete = targetUserNode
+      ? collectSubtreeIds(conv, targetUserNode.id)
+      : new Set([aiNode.id]);
+
+    for (const id of idsToDelete) {
+      delete conv.nodes[id];
+    }
+
+    if (conv.currentLeafId && idsToDelete.has(conv.currentLeafId)) {
+      conv.currentLeafId = anchorParentId;
+    }
+
+    // Đặt lại usage cache để thanh thống kê token tính lại chính xác
+    conv.lastUsageTotalTokens = 0;
+    conv.lastUsageNodeCount = 0;
+    if (Object.keys(conv.nodes).length === 0) {
+      conv.title = "Đoạn chat mới";
+    }
+
+    await persistConversation(conv);
+    renderChatStatsBar(conv);
+    renderMessages();
+    renderDrawerContent();
+    UI.toast(
+      targetUserNode
+        ? "Đã xóa đoạn AI và tin nhắn người dùng đi kèm."
+        : "Đã xóa đoạn tin nhắn AI."
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -2459,14 +2564,22 @@
     $("#btn-open-drawer").addEventListener("click", openDrawer);
     $("#btn-close-drawer").addEventListener("click", closeDrawer);
     $("#drawer-backdrop").addEventListener("click", closeDrawer);
+    $("#btn-header-delete-chat")?.addEventListener("click", () => {
+      if (state.activeChatId) deleteConversationById(state.activeChatId);
+    });
     $("#btn-header-new-chat").addEventListener("click", openNewChatPicker);
     $("#btn-header-settings").addEventListener("click", openSettingsSheet);
     $("#btn-header-open-settings").addEventListener("click", openSettingsSheet);
+    $("#btn-stats-summarize")?.addEventListener("click", () => openSummarizeSheet());
 
     // --- Drawer ---
     $("#btn-drawer-new-chat").addEventListener("click", openNewChatPicker);
     $("#tab-chats").addEventListener("click", () => {
       state.drawerTab = "chats";
+      renderDrawerContent();
+    });
+    $("#tab-personas")?.addEventListener("click", () => {
+      state.drawerTab = "personas";
       renderDrawerContent();
     });
     $("#tab-characters").addEventListener("click", () => {
@@ -2578,6 +2691,8 @@
         openEditMessageSheet(msgId);
       } else if (action === "regenerate") {
         regenerateMessage(msgId);
+      } else if (action === "delete-msg") {
+        deleteMessageTurn(msgId);
       } else if (action === "branch-prev") {
         switchBranch(msgId, -1);
       } else if (action === "branch-next") {

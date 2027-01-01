@@ -916,6 +916,12 @@ svg {
   color: var(--success);
 }
 
+.msg-action-btn.msg-action-danger:hover,
+.msg-action-btn.msg-action-danger:active {
+  background: var(--danger-soft);
+  color: #fca5a5;
+}
+
 /* Bộ chuyển nhánh (< 1/2 >) */
 .branch-switcher {
   display: inline-flex;
